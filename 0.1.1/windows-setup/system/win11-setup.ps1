@@ -2354,7 +2354,9 @@ $lstHistory.Add_SelectedIndexChanged({
     $script:SelectedHistoryEntry = $lstHistory.SelectedItem
     if ($script:SelectedHistoryEntry) {
         $entry=$script:SelectedHistoryEntry
-        $script:historyDetail.Text='Статус: ' + $entry.Status + [Environment]::NewLine + 'Профиль: ' + $entry.Profile + ' · режим: ' + $entry.Mode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + 'Лог: ' + $entry.LogPath
+        $counts=$entry.Counts
+        $countText = if ($counts) { "OK $($counts.OK) · пропущено $($counts.SKIP) · предупреждения $($counts.WARN) · ошибки $($counts.FAIL)" } else { 'Нет подробной статистики' }
+        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + [Environment]::NewLine + 'Лог: ' + $entry.LogPath
     }
 })
 $btnOpenHistoryLog.Add_Click({
@@ -2365,7 +2367,20 @@ $btnOpenHistoryLog.Add_Click({
 $lstHistory.Add_DoubleClick({ $btnOpenHistoryLog.PerformClick() })
 foreach ($entry in (Get-WinUPHistory -Limit 100)) {
     $displayDate = try { ([datetime]$entry.FinishedAt).ToString('dd.MM.yyyy HH:mm') } catch { 'дата неизвестна' }
-    $entry | Add-Member -NotePropertyName Display -NotePropertyValue ("$displayDate  ·  $($entry.Status)  ·  $($entry.Mode)  ·  $($entry.Summary)") -Force
+    $statusText = switch ($entry.Status) {
+        'Completed' { 'Завершено' }
+        'CompletedWithWarnings' { 'Завершено с предупреждениями' }
+        'CompletedWithErrors' { 'Завершено с ошибками' }
+        'Cancelled' { 'Отменено' }
+        'Failed' { 'Ошибка' }
+        default { [string]$entry.Status }
+    }
+    $modeText = switch ($entry.Mode) { 'all' {'Всё'} 'apps' {'Программы'} 'optimize' {'Оптимизация'} 'stress' {'Стресс-тест'} default {[string]$entry.Mode} }
+    $profileText = switch ($entry.Profile) { 'safe' {'Безопасный'} 'balanced' {'Сбалансированный'} 'advanced' {'Расширенный'} default {[string]$entry.Profile} }
+    $entry | Add-Member -NotePropertyName DisplayStatus -NotePropertyValue $statusText -Force
+    $entry | Add-Member -NotePropertyName DisplayMode -NotePropertyValue $modeText -Force
+    $entry | Add-Member -NotePropertyName DisplayProfile -NotePropertyValue $profileText -Force
+    $entry | Add-Member -NotePropertyName Display -NotePropertyValue ("$displayDate  ·  $statusText  ·  $modeText  ·  $($entry.Summary)") -Force
     [void]$lstHistory.Items.Add($entry)
 }
 
@@ -2531,6 +2546,8 @@ $btnStart.Add_Click({
         RemoveBloat=($mode -in 'all','optimize' -and [bool]$chkRemoveBloat.Checked)
         ExtraServices=($optimizeActive -and [bool]$script:optChecks['ExtraServices'].Checked)
         OneDriveRemove=($optimizeActive -and [bool]$script:optChecks['OneDriveRemove'].Checked)
+        OldDrivers=($optimizeActive -and [bool]$script:optChecks['OldDrivers'].Checked)
+        PrivacyHandover=($optimizeActive -and [bool]$script:optChecks['PrivacyHandover'].Checked)
         Hibernate=($optimizeActive -and [bool]$script:optChecks['Hibernate'].Checked)
         ResetBase=($optimizeActive -and [bool]$script:optChecks['ResetBase'].Checked)
     }
