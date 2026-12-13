@@ -2,6 +2,7 @@
 BeforeAll {
     $env:WINUP_DATA_DIR = Join-Path $TestDrive 'winup-data'
     Import-Module (Join-Path $PSScriptRoot '..\0.1.1\windows-setup\system\WinUP.Management.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\0.1.1\windows-setup\system\WinUP.Catalog.psm1') -Force
 }
 
 Describe 'WinUP safety profiles' {
@@ -62,5 +63,20 @@ Describe 'WinUP cancellation state' {
         Test-WinUPCancellationRequested | Should -BeTrue
         Reset-WinUPCancellation
         Test-WinUPCancellationRequested | Should -BeFalse
+    }
+}
+
+Describe 'WinUP software catalog' {
+    It 'contains unique package IDs and display categories' {
+        $catalog = @(Get-WinUPAppCatalog)
+        $catalog.Count | Should -Be 12
+        @($catalog.Id | Select-Object -Unique).Count | Should -Be $catalog.Count
+        ($catalog | Where-Object { [string]::IsNullOrWhiteSpace($_.Category) }).Count | Should -Be 0
+    }
+
+    It 'contains default application associations with file types' {
+        $defaults = @(Get-WinUPDefaultAppCatalog)
+        $defaults.Count | Should -Be 4
+        ($defaults | Where-Object { $_.Types.Count -eq 0 }).Count | Should -Be 0
     }
 }
