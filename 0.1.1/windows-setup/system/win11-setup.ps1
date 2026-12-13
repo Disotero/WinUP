@@ -2051,6 +2051,14 @@ function Apply-Theme {
     if ($btnTheme)    { $btnTheme.BackColor=$t.Card; $btnTheme.ForeColor=$t.Fg; $btnTheme.FlatAppearance.BorderColor=$t.Border2; $btnTheme.FlatAppearance.MouseOverBackColor=$t.Hover; $btnTheme.FlatAppearance.MouseDownBackColor=$t.Card2 }
     if ($btnTransfer) { $btnTransfer.BackColor=$t.Card; $btnTransfer.ForeColor=$t.Fg; $btnTransfer.FlatAppearance.BorderColor=$t.Border2; $btnTransfer.FlatAppearance.MouseOverBackColor=$t.Hover; $btnTransfer.FlatAppearance.MouseDownBackColor=$t.Card2 }
     if ($btnStart)    { $btnStart.BackColor=$t.Accent; $btnStart.ForeColor=$t.AccentFg; $btnStart.FlatAppearance.BorderColor=$t.Accent; $btnStart.FlatAppearance.MouseOverBackColor=$t.AccentHover; $btnStart.FlatAppearance.MouseDownBackColor=$t.AccentWeak }
+    foreach ($b in @($btnAppsAll,$btnAppsNone,$btnOpenHistoryLog)) {
+        if ($b) {
+            $b.BackColor=$t.Card; $b.ForeColor=$t.Fg
+            $b.FlatAppearance.BorderColor=$t.Border2
+            $b.FlatAppearance.MouseOverBackColor=$t.Hover
+            $b.FlatAppearance.MouseDownBackColor=$t.Card2
+        }
+    }
 }
 
 # -------- Окно --------
@@ -2511,8 +2519,10 @@ $btnStart.Add_Click({
         'stress'   { $warn += 'Это займёт около 10–15 минут. Нужен интернет, чтобы скачать тесты.' }
         'optimize' { $warn += 'Обычно это занимает 3–10 минут. Интернет не обязателен.'; if ($OptOptions.SfcDism) { $warn += 'Проверка системных файлов добавит ещё 5–15 минут.' } }
     }
-    if ($chkDisableDefender.Checked) { $warn += 'Защитник Windows будет отключён.' } else { $warn += 'Защитник Windows останется включённым.' }
-    if ($chkDisableUpdates.Checked) { $warn += 'Автоматические обновления Windows будут отключены.' } else { $warn += 'Автоматические обновления Windows останутся включёнными.' }
+    if ($mode -eq 'all') {
+        if ($chkDisableDefender.Checked) { $warn += 'Защитник Windows будет отключён.' } else { $warn += 'Защитник Windows останется включённым.' }
+        if ($chkDisableUpdates.Checked) { $warn += 'Автоматические обновления Windows будут отключены.' } else { $warn += 'Автоматические обновления Windows останутся включёнными.' }
+    }
     $optimizeActive = ($mode -eq 'optimize') -or ($mode -eq 'all' -and [bool]$chkOptimize.Checked)
     $riskFlags = @{
         DisableDefender=($mode -eq 'all' -and [bool]$chkDisableDefender.Checked)
