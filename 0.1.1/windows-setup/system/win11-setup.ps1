@@ -441,6 +441,7 @@ function Write-Step([string]$Title) {
 
 # Status: OK (получилось), SKIP (не нужно / уже сделано), WARN (частично), FAIL (не получилось)
 function Report([string]$Status, [string]$Text, [string]$Details = '') {
+    if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
     Clear-Spinner
     $tag, $color = switch ($Status) {
         'OK'   { '[ OK ]', 'Green' }
@@ -654,6 +655,7 @@ function Invoke-WithRetry([scriptblock]$Action, [int]$Tries = 3, [int]$DelaySec 
     for ($i = 1; $i -le $Tries; $i++) {
         try { return & $Action }
         catch {
+            if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
             if ($i -eq $Tries) { throw }
             Write-Log ("  {0}: попытка {1} не удалась ({2}), жду {3} с и пробую снова" -f $What, $i, $_.Exception.Message, $DelaySec)
             Start-Sleep -Seconds $DelaySec
@@ -2511,15 +2513,16 @@ $btnStart.Add_Click({
     }
     if ($chkDisableDefender.Checked) { $warn += 'Защитник Windows будет отключён.' } else { $warn += 'Защитник Windows останется включённым.' }
     if ($chkDisableUpdates.Checked) { $warn += 'Автоматические обновления Windows будут отключены.' } else { $warn += 'Автоматические обновления Windows останутся включёнными.' }
+    $optimizeActive = ($mode -eq 'optimize') -or ($mode -eq 'all' -and [bool]$chkOptimize.Checked)
     $riskFlags = @{
-        DisableDefender=[bool]$chkDisableDefender.Checked
-        DisableUpdates=[bool]$chkDisableUpdates.Checked
-        DisableServices=[bool]$chkDisableServices.Checked
-        RemoveBloat=[bool]$chkRemoveBloat.Checked
-        ExtraServices=[bool]$script:optChecks['ExtraServices'].Checked
-        OneDriveRemove=[bool]$script:optChecks['OneDriveRemove'].Checked
-        Hibernate=[bool]$script:optChecks['Hibernate'].Checked
-        ResetBase=[bool]$script:optChecks['ResetBase'].Checked
+        DisableDefender=($mode -eq 'all' -and [bool]$chkDisableDefender.Checked)
+        DisableUpdates=($mode -eq 'all' -and [bool]$chkDisableUpdates.Checked)
+        DisableServices=($mode -in 'all','optimize' -and [bool]$chkDisableServices.Checked)
+        RemoveBloat=($mode -in 'all','optimize' -and [bool]$chkRemoveBloat.Checked)
+        ExtraServices=($optimizeActive -and [bool]$script:optChecks['ExtraServices'].Checked)
+        OneDriveRemove=($optimizeActive -and [bool]$script:optChecks['OneDriveRemove'].Checked)
+        Hibernate=($optimizeActive -and [bool]$script:optChecks['Hibernate'].Checked)
+        ResetBase=($optimizeActive -and [bool]$script:optChecks['ResetBase'].Checked)
     }
     $riskItems = @(Get-WinUPRiskItems -Flags $riskFlags)
     if ($riskItems.Count) {
