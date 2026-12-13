@@ -2368,6 +2368,22 @@ $prev.BorderStyle='FixedSingle'; $prev.Width=$rowW; $prev.Height=400; $prev.Font
 $prev.Margin=New-Object Windows.Forms.Padding(2,4,0,0)
 $pPrev.Controls.Add($prev)
 
+function Save-WinUPUiSettings {
+    $profileName = if ($cmbProfile.SelectedItem) { [string]$cmbProfile.SelectedItem.Name } else { $script:SelectedProfile }
+    $selectedIds = @($script:AppChecks.Keys | Where-Object { $script:AppChecks[$_].Checked })
+    $security = @{
+        DisableDefender=[bool]$chkDisableDefender.Checked
+        DisableUpdates=[bool]$chkDisableUpdates.Checked
+        DisableServices=[bool]$chkDisableServices.Checked
+        RemoveBloat=[bool]$chkRemoveBloat.Checked
+    }
+    $script:SelectedProfile = $profileName
+    $script:CurrentSecurityOptions = $security
+    Save-WinUPSettings -Profile $profileName -SelectedAppIds $selectedIds -Theme $script:ThemeName -SecurityOptions $security | Out-Null
+}
+
+$form.Add_FormClosing({ try { Save-WinUPUiSettings } catch {} })
+
 # Раскладка — абсолютными координатами (окно фиксированного размера): меню слева,
 # контент справа, нижняя панель во всю ширину. Без Dock, чтобы исключить любые
 # неожиданности порядка докинга (из-за него контент раньше уходил под меню).
@@ -2378,10 +2394,10 @@ $form.ClientSize = New-Object Drawing.Size(884, 648)
 # Какие шаги включены в выбранном режиме (с учётом настроек $Do... в начале файла)
 function Get-ModeFlags([string]$Mode, [bool]$Stress) {
     $f = [ordered]@{
-        RestorePoint = $DoRestorePoint;  DisableDefender = $DoDisableDefender; DisableServices = $DoDisableServices
-        RemoveBloat  = $DoRemoveBloat;   InstallApps     = $DoInstallApps;     InstallOffice   = $DoInstallOffice
-        UpdateDrivers = $DoUpdateDrivers; GpuDriver      = $DoGpuDriver;       MaxDisplay      = $DoMaxDisplay
-        DisableUpdates = $DoDisableUpdates; StressTest   = $Stress
+        RestorePoint = $DoRestorePoint;  DisableDefender = [bool]$chkDisableDefender.Checked; DisableServices = [bool]$chkDisableServices.Checked
+        RemoveBloat  = [bool]$chkRemoveBloat.Checked; InstallApps = $DoInstallApps; InstallOffice = $DoInstallOffice
+        UpdateDrivers = $DoUpdateDrivers; GpuDriver = $DoGpuDriver; MaxDisplay = $DoMaxDisplay
+        DisableUpdates = [bool]$chkDisableUpdates.Checked; StressTest = $Stress
         GameTweaks = $DoGameTweaks; ComfortTweaks = $DoComfortTweaks; PowerPlan = $DoPowerPlan
         Region = $DoRegion; DefaultApps = $DoDefaultApps; OneDriveEdge = $DoOneDriveEdge; DisableAI = $DoDisableAI
         StartupCleanup = $DoStartupCleanup; Cleanup = $DoCleanup; Optimize = $DoOptimize
@@ -2435,7 +2451,10 @@ function Get-StepList {
     if ($f.DisableDefender) { $steps += '• Отключение Защитника, SmartScreen и запросов UAC' }
     if ($f.DisableServices) { $steps += '• Отключение ненужных служб, телеметрии и рекламы' }
     if ($f.RemoveBloat)     { $steps += '• Удаление встроенного мусора (Clipchamp, Новости, Teams...)' }
-    if ($f.InstallApps)     { $steps += '• Установка программ: ' + (($Apps | ForEach-Object { ($_.Name -split ' \(')[0] }) -join ', ') }
+    if ($f.InstallApps) {
+        $chosenApps = @($Apps | Where-Object { -not $script:AppChecks.ContainsKey($_.Id) -or $script:AppChecks[$_.Id].Checked })
+        $steps += '• Установка программ: ' + (($chosenApps | ForEach-Object { ($_.Name -split ' \(')[0] }) -join ', ')
+    }
     if ($f.InstallOffice)   { $steps += '• Установка Microsoft Office: ' + ($OfficeApps -join ', ') }
     if ($f.UpdateDrivers)   { $steps += '• Обновление драйверов через Центр обновления' }
     if ($f.GpuDriver)       { $steps += '• Драйвер видеокарты с сайта NVIDIA / AMD / Intel' }
@@ -2515,7 +2534,11 @@ if ($form.Tag -ne 'start') {
     exit 0
 }
 Sync-OptOptions
+Save-WinUPUiSettings
 $Mode  = $script:SelMode
+$selectedAppIds = @($script:AppChecks.Keys | Where-Object { $script:AppChecks[$_].Checked })
+$Apps = @($Apps | Where-Object { $_.Id -in $selectedAppIds })
+if (-not $Apps.Count) { $DoInstallApps = $false }
 $DoOptimize = $chkOptimize.Checked
 $flags = Get-ModeFlags $Mode $chk.Checked
 $script:Reinstall = $chkReinstall.Enabled -and $chkReinstall.Checked
