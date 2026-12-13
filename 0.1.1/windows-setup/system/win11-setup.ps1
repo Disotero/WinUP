@@ -2635,8 +2635,21 @@ $script:ProgStep.Location=New-Object Drawing.Point(16,44); $script:ProgForm.Cont
 $script:ProgBar=New-Object Windows.Forms.ProgressBar; $script:ProgBar.Location=New-Object Drawing.Point(16,72); $script:ProgBar.Size=New-Object Drawing.Size(528,20)
 $script:ProgBar.Minimum=0; $script:ProgBar.Maximum=100; $script:ProgForm.Controls.Add($script:ProgBar)
 $script:ProgLog=New-Object Windows.Forms.TextBox; $script:ProgLog.Multiline=$true; $script:ProgLog.ReadOnly=$true; $script:ProgLog.ScrollBars='Vertical'
-$script:ProgLog.BorderStyle='FixedSingle'; $script:ProgLog.Location=New-Object Drawing.Point(16,104); $script:ProgLog.Size=New-Object Drawing.Size(528,350)
+$script:ProgLog.BorderStyle='FixedSingle'; $script:ProgLog.Location=New-Object Drawing.Point(16,104); $script:ProgLog.Size=New-Object Drawing.Size(528,300)
 $script:ProgLog.Font=New-Object Drawing.Font('Consolas',9); $script:ProgForm.Controls.Add($script:ProgLog)
+$script:CancelButton = New-Object Windows.Forms.Button
+$script:CancelButton.Text='Отменить операцию'; $script:CancelButton.SetBounds(394,418,150,34)
+$script:CancelButton.FlatStyle='Flat'; $script:CancelButton.Cursor='Hand'
+$script:CancelButton.Add_Click({
+    $answer = [Windows.Forms.MessageBox]::Show($script:ProgForm,'Текущий установщик или процесс будет остановлен. Он может оставить частично выполненную установку. Продолжить отмену?','Отмена операции','YesNo','Warning')
+    if ($answer -eq [Windows.Forms.DialogResult]::Yes) {
+        Request-WinUPCancellation
+        $script:CancelButton.Enabled=$false
+        $script:CancelButton.Text='Останавливаю...'
+        $script:ProgStep.Text='Останавливаю текущую задачу...'
+    }
+})
+$script:ProgForm.Controls.Add($script:CancelButton)
 $pt=$script:Theme; $script:ProgForm.BackColor=$pt.Bg; $pgHead.BackColor=[Drawing.Color]::Transparent; $pgHead.ForeColor=$pt.Fg
 $script:ProgStep.BackColor=[Drawing.Color]::Transparent; $script:ProgStep.ForeColor=$pt.SubFg; $script:ProgLog.BackColor=$pt.Panel; $script:ProgLog.ForeColor=$pt.Fg
 $script:ProgForm.Show(); [Windows.Forms.Application]::DoEvents()
@@ -4227,6 +4240,19 @@ if ($retryable.Count -and -not $Offline) {
         $warn = @($Results | Where-Object Status -eq 'WARN')
         $fail = @($Results | Where-Object Status -eq 'FAIL')
     }
+}
+
+# История запуска хранится локально в профиле пользователя (не отправляется в сеть).
+if (-not $script:HistoryRecorded) {
+    $runStatus = if ($fail.Count) { 'CompletedWithErrors' } elseif ($warn.Count) { 'CompletedWithWarnings' } else { 'Completed' }
+    Add-WinUPHistoryEntry @{
+        StartedAt=$script:StartTime.ToString('o'); FinishedAt=(Get-Date).ToString('o')
+        Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
+        Summary="Успешно: $ok; пропущено: $skip; предупреждений: $($warn.Count); ошибок: $($fail.Count)"
+        LogPath=$LogFile
+        Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
+    } | Out-Null
+    $script:HistoryRecorded = $true
 }
 
 # --- Уборка: скачанные установщики больше не нужны (драйвер NVIDIA ~700 МБ,
