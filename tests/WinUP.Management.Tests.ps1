@@ -80,3 +80,17 @@ Describe 'WinUP software catalog' {
         ($defaults | Where-Object { $_.Types.Count -eq 0 }).Count | Should -Be 0
     }
 }
+
+Describe 'WinUP HTML reports' {
+    It 'creates a local report and HTML-encodes operation text' {
+        $path = New-WinUPRunReport -Run @{
+            Profile='safe'; Mode='all'; Status='CompletedWithErrors'
+            Summary='Один шаг завершился ошибкой'; StartedAt='2026-12-13T10:00:00'
+            FinishedAt='2026-12-13T10:05:00'; LogPath='C:\\logs\\winup.log'
+        } -Results @([pscustomobject]@{ Status='FAIL'; Text='<script>alert(1)</script>'; Details='ошибка' })
+        $path | Should -Exist
+        $html = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+        $html | Should -Match '&lt;script&gt;'
+        $html | Should -Match 'Один шаг завершился ошибкой'
+    }
+}
