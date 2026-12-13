@@ -51,6 +51,13 @@ if (-not (Test-Path -LiteralPath $script:ManagementModulePath)) {
     throw "Не найден модуль управления WinUP: $script:ManagementModulePath"
 }
 Import-Module $script:ManagementModulePath -Force -ErrorAction Stop
+$script:CatalogModulePath = Join-Path $PSScriptRoot 'WinUP.Catalog.psm1'
+if (-not (Test-Path -LiteralPath $script:CatalogModulePath)) {
+    throw "Не найден модуль каталога WinUP: $script:CatalogModulePath"
+}
+Import-Module $script:CatalogModulePath -Force -ErrorAction Stop
+$Apps = @(Get-WinUPAppCatalog)
+$DefaultApps = @(Get-WinUPDefaultAppCatalog)
 $script:WinUPSettings = Get-WinUPSettings
 $script:SelectedProfile = if ($script:WinUPSettings.Profile) { [string]$script:WinUPSettings.Profile } else { 'safe' }
 $script:HistoryRecorded = $false
@@ -199,37 +206,7 @@ $MonitorOffMinutes = 20
 $StartupBlock = @('Steam', 'Discord', 'OneDrive', 'MicrosoftEdgeAutoLaunch*', 'EpicGamesLauncher',
                   'Spotify', 'Teams', 'com.squirrel.Teams.Teams', 'Skype*', 'CCleaner*')
 
-# --- Программы по умолчанию: какая программа открывает какие файлы ---
-# Match — как программа называется в реестре (регулярное выражение)
-$DefaultApps = @(
-    @{ Name = 'Google Chrome'; Match = 'Chrome';     Types = @('http', 'https', '.htm', '.html', '.pdf') }
-    @{ Name = 'ImageGlass';    Match = 'ImageGlass'; Types = @('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tif', '.tiff', '.heic', '.ico') }
-    @{ Name = 'VLC';           Match = 'VLC';        Types = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.flv', '.mp3', '.flac', '.wav', '.m4a', '.ogg') }
-    @{ Name = 'WinRAR';        Match = 'WinRAR';     Types = @('.zip', '.rar', '.7z', '.tar', '.gz') }
-)
-
-# Порядок важен: сначала библиотеки, от которых зависят другие программы, потом архиваторы
-# (7-Zip нужен для распаковки драйвера NVIDIA), потом всё остальное.
-$Apps = @(
-    # Системные библиотеки (нужны играм и многим программам)
-    @{ Id = 'Microsoft.VCRedist.2015+.x64'; Name = 'Visual C++ 2015-2022 x64' }
-    @{ Id = 'Microsoft.VCRedist.2015+.x86'; Name = 'Visual C++ 2015-2022 x86' }
-    # Архиваторы
-    @{ Id = '7zip.7zip';                    Name = '7-Zip' }
-    @{ Id = 'RARLab.WinRAR';                Name = 'WinRAR' }
-    # Браузер и общение
-    @{ Id = 'Google.Chrome';                Name = 'Google Chrome' }
-    @{ Id = 'Telegram.TelegramDesktop';     Name = 'Telegram' }
-    @{ Id = 'Discord.Discord';              Name = 'Discord' }
-    # Игры и загрузки
-    @{ Id = 'Valve.Steam';                  Name = 'Steam' }
-    @{ Id = 'qBittorrent.qBittorrent';      Name = 'qBittorrent (торрент, без рекламы)' }
-    # Медиа
-    @{ Id = 'VideoLAN.VLC';                 Name = 'VLC' }
-    @{ Id = 'DuongDieuPhap.ImageGlass';     Name = 'ImageGlass (просмотр фото)' }
-    # Инструменты
-    @{ Id = 'Notepad++.Notepad++';          Name = 'Notepad++' }
-)
+# Каталоги программ и ассоциаций файлов загружаются из WinUP.Catalog.psm1.
 
 # Microsoft Office. Нужна лицензия: подписка Microsoft 365 или купленный Office.
 #   Подписка Microsoft 365 (Personal / Family) -> 'O365HomePremRetail'
@@ -2250,7 +2227,7 @@ foreach ($app in $Apps) {
     $row = New-Object Windows.Forms.Panel
     $row.Width=$rowW; $row.Height=34; $row.Margin=New-Object Windows.Forms.Padding(0,1,0,1)
     $cb = New-Object Windows.Forms.CheckBox
-    $cb.Text="$($app.Name)  ·  $($app.Id)"; $cb.Tag=$app.Id; $cb.AutoSize=$false
+    $cb.Text="$($app.Category)  ·  $($app.Name)  ·  $($app.Id)"; $cb.Tag=$app.Id; $cb.AutoSize=$false
     $cb.SetBounds(4,4,($rowW-8),26)
     $cb.Checked=((-not $hasSavedAppSelection) -or ($app.Id -in $selectedSavedApps))
     $cb.Font=New-Object Drawing.Font('Segoe UI',9.5); $cb.Add_CheckedChanged({ Update-Preview })
