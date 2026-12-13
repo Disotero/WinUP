@@ -45,23 +45,52 @@ param(
     [switch]$PrepareOffline
 )
 
+# Сервисы управления WinUP: профили безопасности, настройки, история и отмена.
+$script:ManagementModulePath = Join-Path $PSScriptRoot 'WinUP.Management.psm1'
+if (-not (Test-Path -LiteralPath $script:ManagementModulePath)) {
+    throw "Не найден модуль управления WinUP: $script:ManagementModulePath"
+}
+Import-Module $script:ManagementModulePath -Force -ErrorAction Stop
+$script:WinUPSettings = Get-WinUPSettings
+$script:SelectedProfile = if ($script:WinUPSettings.Profile) { [string]$script:WinUPSettings.Profile } else { 'safe' }
+$script:HistoryRecorded = $false
+Reset-WinUPCancellation
+
 # Любая непредвиденная ошибка: показать её и не закрывать окно, чтобы было видно, что случилось
 trap {
-    $msg = "ОШИБКА: $($_.Exception.Message)"
+    $isCancelled = $_.Exception -is [System.OperationCanceledException]
+    $msg = if ($isCancelled) { 'Операция отменена пользователем.' } else { "ОШИБКА: $($_.Exception.Message)" }
     if ($_.InvocationInfo.ScriptLineNumber) { $msg += "`nСтрока $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" }
-    Write-Host ''; Write-Host $msg -ForegroundColor Red
-    try { Write-Log "ОШИБКА: $($_ | Out-String)" } catch {}
+    Write-Host ''; Write-Host $msg -ForegroundColor $(if ($isCancelled) { 'Yellow' } else { 'Red' })
+    try { if (-not $isCancelled) { Write-Log "ОШИБКА: $($_ | Out-String)" } else { Write-Log 'Операция отменена пользователем.' } } catch {}
+    if (-not $script:HistoryRecorded) {
+        try {
+            $historyStart = if ($script:StartTime) { $script:StartTime.ToString('o') } else { (Get-Date).ToString('o') }
+            $historyCounts = @{ OK=0; SKIP=0; WARN=0; FAIL=0 }
+            if ($script:Results) { foreach ($key in @('OK','SKIP','WARN','FAIL')) { $historyCounts[$key] = @($script:Results | Where-Object Status -eq $key).Count } }
+            Add-WinUPHistoryEntry @{
+                StartedAt=$historyStart; FinishedAt=(Get-Date).ToString('o')
+                Status=$(if ($isCancelled) { 'Cancelled' } else { 'Failed' })
+                Profile=$script:SelectedProfile; Mode=$(if ($Mode) { $Mode } else { 'unknown' })
+                Summary=$msg; LogPath=$(if ($LogFile) { $LogFile } else { '' }); Counts=$historyCounts
+            } | Out-Null
+            $script:HistoryRecorded = $true
+        } catch {}
+    }
     # Прибраться перед выходом: выгрузить профиль по умолчанию (если был загружен для «режима передачи»)
     # и вернуть разрешение сна. Всё в try/catch: на раннем этапе функций и типов может ещё не быть.
     try { if (Get-Command Dismount-DefaultUserHive -ErrorAction SilentlyContinue) { Dismount-DefaultUserHive } } catch {}
     try { if ('SleepBlock' -as [type]) { [void][SleepBlock]::SetThreadExecutionState([uint32]2147483648) } } catch {}
     # Если GUI уже загружен (консоль может быть скрыта) — показываем ошибку окном, иначе ждём Enter в консоли
     if ('System.Windows.Forms.MessageBox' -as [type]) {
-        try { [System.Windows.Forms.MessageBox]::Show("$msg`n`nСфотографируйте это окно и пришлите.", 'WinUP — ошибка', 'OK', 'Error') | Out-Null } catch {}
+        try {
+            $icon = if ($isCancelled) { 'Information' } else { 'Error' }
+            [Windows.Forms.MessageBox]::Show($msg, $(if ($isCancelled) { 'WinUP — отменено' } else { 'WinUP — ошибка' }), 'OK', $icon) | Out-Null
+        } catch {}
     } else {
-        Read-Host 'Скрипт остановлен. Сфотографируйте ошибку и нажмите Enter' | Out-Null
+        if (-not $isCancelled) { Read-Host 'Скрипт остановлен. Сфотографируйте ошибку и нажмите Enter' | Out-Null }
     }
-    exit 1
+    exit $(if ($isCancelled) { 2 } else { 1 })
 }
 
 # ============================================================================
