@@ -11,6 +11,7 @@ windows-setup\
 └── system\
     ├── win11-setup.ps1            — основной сценарий (установка, оптимизация, тесты, GUI)
     ├── WinUP.Management.psm1      — профили, настройки, оценка рисков, история и отмена
+    ├── WinUP.Catalog.psm1         — каталог программ и ассоциаций файлов
     ├── data-transfer.ps1          — модуль переноса данных
     ├── launcher-setup.ps1         — лаунчер для сборки «Настройка Windows.exe»
     ├── launcher-transfer.ps1      — лаунчер для сборки «Перенос данных.exe»
