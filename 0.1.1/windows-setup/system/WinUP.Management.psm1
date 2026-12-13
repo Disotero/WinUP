@@ -110,7 +110,7 @@ function Get-WinUPRiskItems {
             $risks.Add([pscustomobject]$item)
         }
     }
-    return @($risks)
+    return $risks.ToArray()
 }
 
 function Add-WinUPHistoryEntry {
@@ -127,7 +127,7 @@ function Add-WinUPHistoryEntry {
         Mode = [string]$Entry.Mode
         Summary = [string]$Entry.Summary
         LogPath = [string]$Entry.LogPath
-        Counts = $Entry.Counts
+        Counts = if ($Entry.ContainsKey('Counts')) { $Entry['Counts'] } else { $null }
     }
     $line = ($record | ConvertTo-Json -Depth 8 -Compress) + [Environment]::NewLine
     $utf8 = New-Object System.Text.UTF8Encoding($false)
