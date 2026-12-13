@@ -4273,31 +4273,6 @@ if ($retryable.Count -and -not $Offline) {
     }
 }
 
-# История запуска хранится локально в профиле пользователя (не отправляется в сеть).
-# Пересчитываем после возможных повторных установок, чтобы журнал отражал итоговый результат.
-$ok   = @($Results | Where-Object Status -eq 'OK').Count
-$skip = @($Results | Where-Object Status -eq 'SKIP').Count
-$warn = @($Results | Where-Object Status -eq 'WARN')
-$fail = @($Results | Where-Object Status -eq 'FAIL')
-if (-not $script:HistoryRecorded) {
-    $runFinished = (Get-Date).ToString('o')
-    $runSummary = "Успешно: $ok; пропущено: $skip; предупреждений: $($warn.Count); ошибок: $($fail.Count)"
-    $reportPath = ''
-    try {
-        $reportPath = New-WinUPRunReport -Run @{
-            Profile=$script:SelectedProfile; Mode=$Mode; Status=$runStatus
-            Summary=$runSummary; StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished; LogPath=$LogFile
-        } -Results @($Results) -ManualActions @($script:ManualActions)
-    } catch { Write-Log "Не удалось создать HTML-отчёт: $($_.Exception.Message)" }
-    Add-WinUPHistoryEntry @{
-        StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
-        Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
-        Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
-        Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
-    } | Out-Null
-    $script:HistoryRecorded = $true
-}
-
 # --- Уборка: скачанные установщики больше не нужны (драйвер NVIDIA ~700 МБ,
 #     AMD и офисный установщик лежат в C:\Windows\Temp\win11-setup и копятся между запусками).
 #     Файлы офлайн-папки (если работали без интернета) не трогаем.
@@ -4318,6 +4293,31 @@ $bundle = New-ReportBundle
 if ($bundle) {
     Write-Host ''
     Write-Host "Отчёт для разбора (один файл, удобно отправить): $bundle" -ForegroundColor Green
+}
+
+# История и HTML-отчёт формируются после всех операций, повторных установок и уборки.
+$ok   = @($Results | Where-Object Status -eq 'OK').Count
+$skip = @($Results | Where-Object Status -eq 'SKIP').Count
+$warn = @($Results | Where-Object Status -eq 'WARN')
+$fail = @($Results | Where-Object Status -eq 'FAIL')
+if (-not $script:HistoryRecorded) {
+    $runStatus = if ($fail.Count) { 'CompletedWithErrors' } elseif ($warn.Count) { 'CompletedWithWarnings' } else { 'Completed' }
+    $runFinished = (Get-Date).ToString('o')
+    $runSummary = "Успешно: $ok; пропущено: $skip; предупреждений: $($warn.Count); ошибок: $($fail.Count)"
+    $reportPath = ''
+    try {
+        $reportPath = New-WinUPRunReport -Run @{
+            Profile=$script:SelectedProfile; Mode=$Mode; Status=$runStatus
+            Summary=$runSummary; StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished; LogPath=$LogFile
+        } -Results @($Results) -ManualActions @($script:ManualActions)
+    } catch { Write-Log "Не удалось создать HTML-отчёт: $($_.Exception.Message)" }
+    Add-WinUPHistoryEntry @{
+        StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
+        Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
+        Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
+        Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
+    } | Out-Null
+    $script:HistoryRecorded = $true
 }
 
 Write-Host ''
