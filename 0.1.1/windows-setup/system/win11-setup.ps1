@@ -45,23 +45,69 @@ param(
     [switch]$PrepareOffline
 )
 
+# Сервисы управления WinUP: профили безопасности, настройки, история и отмена.
+$script:ManagementModulePath = Join-Path $PSScriptRoot 'WinUP.Management.psm1'
+if (-not (Test-Path -LiteralPath $script:ManagementModulePath)) {
+    throw "Не найден модуль управления WinUP: $script:ManagementModulePath"
+}
+Import-Module $script:ManagementModulePath -Force -ErrorAction Stop
+$script:CatalogModulePath = Join-Path $PSScriptRoot 'WinUP.Catalog.psm1'
+if (-not (Test-Path -LiteralPath $script:CatalogModulePath)) {
+    throw "Не найден модуль каталога WinUP: $script:CatalogModulePath"
+}
+Import-Module $script:CatalogModulePath -Force -ErrorAction Stop
+$Apps = @(Get-WinUPAppCatalog)
+$DefaultApps = @(Get-WinUPDefaultAppCatalog)
+$script:WinUPSettings = Get-WinUPSettings
+$script:SelectedProfile = if ($script:WinUPSettings.Profile) { [string]$script:WinUPSettings.Profile } else { 'safe' }
+$script:HistoryRecorded = $false
+Reset-WinUPCancellation
+
 # Любая непредвиденная ошибка: показать её и не закрывать окно, чтобы было видно, что случилось
 trap {
-    $msg = "ОШИБКА: $($_.Exception.Message)"
+    $isCancelled = $_.Exception -is [System.OperationCanceledException]
+    $msg = if ($isCancelled) { 'Операция отменена пользователем.' } else { "ОШИБКА: $($_.Exception.Message)" }
     if ($_.InvocationInfo.ScriptLineNumber) { $msg += "`nСтрока $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" }
-    Write-Host ''; Write-Host $msg -ForegroundColor Red
-    try { Write-Log "ОШИБКА: $($_ | Out-String)" } catch {}
+    Write-Host ''; Write-Host $msg -ForegroundColor $(if ($isCancelled) { 'Yellow' } else { 'Red' })
+    try { if (-not $isCancelled) { Write-Log "ОШИБКА: $($_ | Out-String)" } else { Write-Log 'Операция отменена пользователем.' } } catch {}
+    if (-not $script:HistoryRecorded) {
+        try {
+            $historyStart = if ($script:StartTime) { $script:StartTime.ToString('o') } else { (Get-Date).ToString('o') }
+            $historyCounts = @{ OK=0; SKIP=0; WARN=0; FAIL=0 }
+            if ($script:Results) { foreach ($key in @('OK','SKIP','WARN','FAIL')) { $historyCounts[$key] = @($script:Results | Where-Object Status -eq $key).Count } }
+            $historyFinished = (Get-Date).ToString('o')
+            $historyMode = if ($Mode) { $Mode } else { 'unknown' }
+            $historyStatus = if ($isCancelled) { 'Cancelled' } else { 'Failed' }
+            $historyLog = if ($LogFile) { $LogFile } else { '' }
+            $reportPath = ''
+            try {
+                $reportPath = New-WinUPRunReport -Run @{
+                    Profile=$script:SelectedProfile; Mode=$historyMode; Status=$historyStatus
+                    Summary=$msg; StartedAt=$historyStart; FinishedAt=$historyFinished; LogPath=$historyLog
+                } -Results @($script:Results) -ManualActions @($script:ManualActions)
+            } catch {}
+            Add-WinUPHistoryEntry @{
+                StartedAt=$historyStart; FinishedAt=$historyFinished
+                Status=$historyStatus; Profile=$script:SelectedProfile; Mode=$historyMode
+                Summary=$msg; LogPath=$historyLog; Counts=$historyCounts; ReportPath=$reportPath
+            } | Out-Null
+            $script:HistoryRecorded = $true
+        } catch {}
+    }
     # Прибраться перед выходом: выгрузить профиль по умолчанию (если был загружен для «режима передачи»)
     # и вернуть разрешение сна. Всё в try/catch: на раннем этапе функций и типов может ещё не быть.
     try { if (Get-Command Dismount-DefaultUserHive -ErrorAction SilentlyContinue) { Dismount-DefaultUserHive } } catch {}
     try { if ('SleepBlock' -as [type]) { [void][SleepBlock]::SetThreadExecutionState([uint32]2147483648) } } catch {}
     # Если GUI уже загружен (консоль может быть скрыта) — показываем ошибку окном, иначе ждём Enter в консоли
     if ('System.Windows.Forms.MessageBox' -as [type]) {
-        try { [System.Windows.Forms.MessageBox]::Show("$msg`n`nСфотографируйте это окно и пришлите.", 'WinUP — ошибка', 'OK', 'Error') | Out-Null } catch {}
+        try {
+            $icon = if ($isCancelled) { 'Information' } else { 'Error' }
+            [Windows.Forms.MessageBox]::Show($msg, $(if ($isCancelled) { 'WinUP — отменено' } else { 'WinUP — ошибка' }), 'OK', $icon) | Out-Null
+        } catch {}
     } else {
-        Read-Host 'Скрипт остановлен. Сфотографируйте ошибку и нажмите Enter' | Out-Null
+        if (-not $isCancelled) { Read-Host 'Скрипт остановлен. Сфотографируйте ошибку и нажмите Enter' | Out-Null }
     }
-    exit 1
+    exit $(if ($isCancelled) { 2 } else { 1 })
 }
 
 # ============================================================================
@@ -109,10 +155,32 @@ $OptDefaults = [ordered]@{
     PrivacyHandover = $false   # очистить историю (недавние, «Выполнить», буфер) — для передачи ПК
     ResetBase       = $false   # 🔴 предельное сжатие WinSxS: НЕОБРАТИМО, нельзя удалять обновления
 }
+
+# Безопасный профиль — стартовый режим по умолчанию. Системная защита, обновления,
+# службы и встроенные приложения остаются нетронутыми, пока пользователь сам не изменит настройки.
+$initialProfile = Get-WinUPProfile -Name $script:SelectedProfile
+$DoDisableDefender = [bool]$initialProfile.DisableDefender
+$DoDisableUpdates  = [bool]$initialProfile.DisableUpdates
+$DoDisableServices = [bool]$initialProfile.DisableServices
+$DoRemoveBloat     = [bool]$initialProfile.RemoveBloat
+$script:SavedSecurityOptions = $script:WinUPSettings.SecurityOptions
+if ($script:SavedSecurityOptions) {
+    foreach ($key in @('DisableDefender','DisableUpdates','DisableServices','RemoveBloat')) {
+        $savedProperty = $script:SavedSecurityOptions.PSObject.Properties[$key]
+        if ($savedProperty) {
+            switch ($key) {
+                'DisableDefender' { $DoDisableDefender = [bool]$savedProperty.Value }
+                'DisableUpdates'  { $DoDisableUpdates = [bool]$savedProperty.Value }
+                'DisableServices' { $DoDisableServices = [bool]$savedProperty.Value }
+                'RemoveBloat'     { $DoRemoveBloat = [bool]$savedProperty.Value }
+            }
+        }
+    }
+}
 # Показывать ли окно консоли (подробный лог) во время работы. $true = видно, $false = скрыть.
 $ShowConsole = $false
 # Тема окна: 'light' (светлая) или 'dark' (тёмная)
-$UiTheme = 'dark'
+$UiTheme = if ($script:WinUPSettings.Theme -in @('dark','light')) { $script:WinUPSettings.Theme } else { 'dark' }
 
 # Галочка «Со стресс-тестом» в стартовом окне по умолчанию ($true = стоит)
 $StressTestDefault = $false
@@ -148,37 +216,7 @@ $MonitorOffMinutes = 20
 $StartupBlock = @('Steam', 'Discord', 'OneDrive', 'MicrosoftEdgeAutoLaunch*', 'EpicGamesLauncher',
                   'Spotify', 'Teams', 'com.squirrel.Teams.Teams', 'Skype*', 'CCleaner*')
 
-# --- Программы по умолчанию: какая программа открывает какие файлы ---
-# Match — как программа называется в реестре (регулярное выражение)
-$DefaultApps = @(
-    @{ Name = 'Google Chrome'; Match = 'Chrome';     Types = @('http', 'https', '.htm', '.html', '.pdf') }
-    @{ Name = 'ImageGlass';    Match = 'ImageGlass'; Types = @('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tif', '.tiff', '.heic', '.ico') }
-    @{ Name = 'VLC';           Match = 'VLC';        Types = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.flv', '.mp3', '.flac', '.wav', '.m4a', '.ogg') }
-    @{ Name = 'WinRAR';        Match = 'WinRAR';     Types = @('.zip', '.rar', '.7z', '.tar', '.gz') }
-)
-
-# Порядок важен: сначала библиотеки, от которых зависят другие программы, потом архиваторы
-# (7-Zip нужен для распаковки драйвера NVIDIA), потом всё остальное.
-$Apps = @(
-    # Системные библиотеки (нужны играм и многим программам)
-    @{ Id = 'Microsoft.VCRedist.2015+.x64'; Name = 'Visual C++ 2015-2022 x64' }
-    @{ Id = 'Microsoft.VCRedist.2015+.x86'; Name = 'Visual C++ 2015-2022 x86' }
-    # Архиваторы
-    @{ Id = '7zip.7zip';                    Name = '7-Zip' }
-    @{ Id = 'RARLab.WinRAR';                Name = 'WinRAR' }
-    # Браузер и общение
-    @{ Id = 'Google.Chrome';                Name = 'Google Chrome' }
-    @{ Id = 'Telegram.TelegramDesktop';     Name = 'Telegram' }
-    @{ Id = 'Discord.Discord';              Name = 'Discord' }
-    # Игры и загрузки
-    @{ Id = 'Valve.Steam';                  Name = 'Steam' }
-    @{ Id = 'qBittorrent.qBittorrent';      Name = 'qBittorrent (торрент, без рекламы)' }
-    # Медиа
-    @{ Id = 'VideoLAN.VLC';                 Name = 'VLC' }
-    @{ Id = 'DuongDieuPhap.ImageGlass';     Name = 'ImageGlass (просмотр фото)' }
-    # Инструменты
-    @{ Id = 'Notepad++.Notepad++';          Name = 'Notepad++' }
-)
+# Каталоги программ и ассоциаций файлов загружаются из WinUP.Catalog.psm1.
 
 # Microsoft Office. Нужна лицензия: подписка Microsoft 365 или купленный Office.
 #   Подписка Microsoft 365 (Personal / Family) -> 'O365HomePremRetail'
@@ -360,6 +398,7 @@ function Clear-Spinner {
 # Номер шага считается сам: «шаг N из M» (M — сколько шагов включено в выбранном режиме)
 $script:StepNo = 0
 function Write-Step([string]$Title) {
+    if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
     Clear-Spinner
     $n = ''
     if ($Title -ne 'ИТОГ') { $script:StepNo++; $n = $script:StepNo; $Title = "$n. $Title" }
@@ -389,6 +428,7 @@ function Write-Step([string]$Title) {
 
 # Status: OK (получилось), SKIP (не нужно / уже сделано), WARN (частично), FAIL (не получилось)
 function Report([string]$Status, [string]$Text, [string]$Details = '') {
+    if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
     Clear-Spinner
     $tag, $color = switch ($Status) {
         'OK'   { '[ OK ]', 'Green' }
@@ -498,6 +538,24 @@ function Receive-TaskLines($Task) {
     }
 }
 
+function Stop-WinUPTaskInternal($Task) {
+    if (-not $Task) { return }
+    if ($Task.Kind -eq 'process') {
+        try {
+            if (-not $Task.Proc.HasExited) {
+                try { Start-Process taskkill.exe -ArgumentList "/PID $($Task.Proc.Id) /T /F" -WindowStyle Hidden -Wait } catch {}
+                try { if (-not $Task.Proc.HasExited) { $Task.Proc.Kill() } } catch {}
+                try { $Task.Proc.WaitForExit(5000) } catch {}
+            }
+        } catch {}
+    } else {
+        try { $Task.PS.Stop() } catch {}
+        try { $Task.PS.Dispose() } catch {}
+        try { $Task.PS.Runspace.Dispose() } catch {}
+    }
+    try { [void]$script:BgTasks.Remove($Task) } catch {}
+}
+
 # Ждёт задачу, показывая индикатор. Возвращает результат скрипта или код выхода программы.
 # -TimeoutSec: через сколько секунд принудительно закрыть программу (вместе со всеми её окнами)
 # -KillNames:  имена процессов, которые нужно закрыть после задачи (окна, оставшиеся после программы)
@@ -505,6 +563,13 @@ function Wait-Task($Task, [int]$TimeoutSec = 0, [string[]]$KillNames = @()) {
     $frame = 0
     $Task | Add-Member -NotePropertyName TimedOut -NotePropertyValue $false -Force
     while (-not (Test-TaskDone $Task)) {
+        if (Test-WinUPCancellationRequested) {
+            Write-Log 'Запрошена отмена: останавливаю текущую задачу и фоновые процессы.'
+            foreach ($runningTask in @($script:BgTasks)) { Stop-WinUPTaskInternal $runningTask }
+            Stop-WinUPTaskInternal $Task
+            Clear-Spinner
+            throw [System.OperationCanceledException]::new('Операция остановлена пользователем. Установщик мог не завершить текущую транзакцию.')
+        }
         if ($TimeoutSec -and $Task.Kind -eq 'process' -and $Task.Timer.Elapsed.TotalSeconds -gt $TimeoutSec) {
             if (-not $Task.TimedOut) {
                 $Task.TimedOut = $true
@@ -577,6 +642,7 @@ function Invoke-WithRetry([scriptblock]$Action, [int]$Tries = 3, [int]$DelaySec 
     for ($i = 1; $i -le $Tries; $i++) {
         try { return & $Action }
         catch {
+            if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
             if ($i -eq $Tries) { throw }
             Write-Log ("  {0}: попытка {1} не удалась ({2}), жду {3} с и пробую снова" -f $What, $i, $_.Exception.Message, $DelaySec)
             Start-Sleep -Seconds $DelaySec
@@ -1922,6 +1988,10 @@ function Recolor-Labels($parent,$t) {
             $c.ForeColor = if ($c.Tag -eq 'danger') { $t.Danger } elseif ($c.Tag -eq 'sub' -or $c.Tag -eq 'section') { $t.SubFg } else { $t.Fg }
         } elseif ($n -eq 'LinkLabel') {
             $c.BackColor=[Drawing.Color]::Transparent; $c.LinkColor=$t.Accent; $c.ActiveLinkColor=$t.AccentHover; $c.ForeColor=$t.SubFg
+        } elseif ($n -eq 'CheckBox' -or $n -eq 'RadioButton') {
+            $c.BackColor=$t.Bg; $c.ForeColor=$t.Fg
+        } elseif ($n -eq 'ListBox' -or $n -eq 'ComboBox') {
+            $c.BackColor=$t.Card; $c.ForeColor=$t.Fg
         }
         if ($c.Controls.Count) { Recolor-Labels $c $t }
     }
@@ -1968,6 +2038,14 @@ function Apply-Theme {
     if ($btnTheme)    { $btnTheme.BackColor=$t.Card; $btnTheme.ForeColor=$t.Fg; $btnTheme.FlatAppearance.BorderColor=$t.Border2; $btnTheme.FlatAppearance.MouseOverBackColor=$t.Hover; $btnTheme.FlatAppearance.MouseDownBackColor=$t.Card2 }
     if ($btnTransfer) { $btnTransfer.BackColor=$t.Card; $btnTransfer.ForeColor=$t.Fg; $btnTransfer.FlatAppearance.BorderColor=$t.Border2; $btnTransfer.FlatAppearance.MouseOverBackColor=$t.Hover; $btnTransfer.FlatAppearance.MouseDownBackColor=$t.Card2 }
     if ($btnStart)    { $btnStart.BackColor=$t.Accent; $btnStart.ForeColor=$t.AccentFg; $btnStart.FlatAppearance.BorderColor=$t.Accent; $btnStart.FlatAppearance.MouseOverBackColor=$t.AccentHover; $btnStart.FlatAppearance.MouseDownBackColor=$t.AccentWeak }
+    foreach ($b in @($btnAppsAll,$btnAppsNone,$btnOpenHistoryLog,$btnOpenHistoryReport)) {
+        if ($b) {
+            $b.BackColor=$t.Card; $b.ForeColor=$t.Fg
+            $b.FlatAppearance.BorderColor=$t.Border2
+            $b.FlatAppearance.MouseOverBackColor=$t.Hover
+            $b.FlatAppearance.MouseDownBackColor=$t.Card2
+        }
+    }
 }
 
 # -------- Окно --------
@@ -2033,9 +2111,12 @@ $script:sideBar.Controls.Add($lblVer)
 
 # Пункты навигации
 $navDefs=@(
-    @{ Key='run';  Icon=[char]0x25B6; Label='Запуск' }
-    @{ Key='opt';  Icon=[char]0x2726; Label='Оптимизация' }
-    @{ Key='prev'; Icon=[char]0x2630; Label='Что будет' }
+    @{ Key='run';      Icon=[char]0x25B6; Label='Запуск' }
+    @{ Key='apps';     Icon=[char]0x25A6; Label='Программы' }
+    @{ Key='opt';      Icon=[char]0x2726; Label='Оптимизация' }
+    @{ Key='settings'; Icon=[char]0x2699; Label='Настройки' }
+    @{ Key='history';  Icon=[char]0x25F7; Label='История' }
+    @{ Key='prev';     Icon=[char]0x2630; Label='Что будет' }
 )
 $navY=80
 foreach ($nd in $navDefs) {
@@ -2138,6 +2219,34 @@ $lnk.Add_LinkClicked({
 })
 Add-Spacer $pRun 20
 
+# ---- Раздел «Программы» ----
+$pApps = New-Page 'apps'
+Add-PageTitle $pApps 'Программы' 'Выберите приложения для установки. Уже установленные пакеты автоматически пропускаются.'
+$script:AppChecks = @{}
+$appActions = New-Object Windows.Forms.FlowLayoutPanel
+$appActions.FlowDirection='LeftToRight'; $appActions.WrapContents=$false; $appActions.AutoSize=$true
+$appActions.Margin=New-Object Windows.Forms.Padding(0,4,0,8)
+$btnAppsAll = New-Object Windows.Forms.Button
+$btnAppsAll.Text='Выбрать все'; $btnAppsAll.AutoSize=$true; $btnAppsAll.FlatStyle='Flat'; $btnAppsAll.Cursor='Hand'
+$btnAppsNone = New-Object Windows.Forms.Button
+$btnAppsNone.Text='Снять все'; $btnAppsNone.AutoSize=$true; $btnAppsNone.FlatStyle='Flat'; $btnAppsNone.Cursor='Hand'
+$appActions.Controls.Add($btnAppsAll); $appActions.Controls.Add($btnAppsNone); $pApps.Controls.Add($appActions)
+$hasSavedAppSelection = $null -ne $script:WinUPSettings.SelectedAppIds
+$selectedSavedApps = @($script:WinUPSettings.SelectedAppIds)
+foreach ($app in $Apps) {
+    $row = New-Object Windows.Forms.Panel
+    $row.Width=$rowW; $row.Height=34; $row.Margin=New-Object Windows.Forms.Padding(0,1,0,1)
+    $cb = New-Object Windows.Forms.CheckBox
+    $cb.Text="$($app.Category)  ·  $($app.Name)  ·  $($app.Id)"; $cb.Tag=$app.Id; $cb.AutoSize=$false
+    $cb.SetBounds(4,4,($rowW-8),26)
+    $cb.Checked=((-not $hasSavedAppSelection) -or ($app.Id -in $selectedSavedApps))
+    $cb.Font=New-Object Drawing.Font('Segoe UI',9.5); $cb.Add_CheckedChanged({ Update-Preview })
+    $row.Controls.Add($cb); $pApps.Controls.Add($row); $script:AppChecks[$app.Id]=$cb
+}
+$btnAppsAll.Add_Click({ foreach ($cb in $script:AppChecks.Values) { $cb.Checked=$true } })
+$btnAppsNone.Add_Click({ foreach ($cb in $script:AppChecks.Values) { $cb.Checked=$false } })
+Add-Spacer $pApps 20
+
 # ---- Раздел «Оптимизация» ----
 $pOpt = New-Page 'opt'
 Add-PageTitle $pOpt 'Оптимизация' 'Базовая очистка и безопасные настройки выполняются всегда. Ниже — дополнительные опции (по умолчанию выключены).'
@@ -2164,6 +2273,117 @@ $chkReset.Add_CheckedChanged({ Update-Preview })
 $pOpt.Controls.Add($chkReset); $script:optChecks['ResetBase']=$chkReset
 Add-Spacer $pOpt 24
 
+# ---- Раздел «Настройки» ----
+$pSettings = New-Page 'settings'
+Add-PageTitle $pSettings 'Настройки безопасности' 'Профиль задаёт стартовые значения. Опасные изменения отдельно подтверждаются перед запуском.'
+$profileLabel = New-Object Windows.Forms.Label
+$profileLabel.Text='Профиль оптимизации'; $profileLabel.AutoSize=$true; $profileLabel.Margin=New-Object Windows.Forms.Padding(2,8,0,2)
+$pSettings.Controls.Add($profileLabel)
+$cmbProfile = New-Object Windows.Forms.ComboBox
+$cmbProfile.DropDownStyle='DropDownList'; $cmbProfile.Width=280; $cmbProfile.Margin=New-Object Windows.Forms.Padding(2,2,0,8)
+[void]$cmbProfile.Items.Add([pscustomobject]@{ Name='safe'; Title='Безопасный' })
+[void]$cmbProfile.Items.Add([pscustomobject]@{ Name='balanced'; Title='Сбалансированный' })
+[void]$cmbProfile.Items.Add([pscustomobject]@{ Name='advanced'; Title='Расширенный' })
+$cmbProfile.DisplayMember='Title'
+$profileItem = @($cmbProfile.Items | Where-Object { $_.Name -eq $script:SelectedProfile }) | Select-Object -First 1
+$cmbProfile.SelectedItem=$profileItem
+$pSettings.Controls.Add($cmbProfile)
+$profileDescription = New-Object Windows.Forms.Label
+$profileDescription.Text=(Get-WinUPProfile -Name $script:SelectedProfile).Description
+$profileDescription.Tag='sub'; $profileDescription.AutoSize=$true; $profileDescription.MaximumSize=New-Object Drawing.Size($rowW,0)
+$profileDescription.Margin=New-Object Windows.Forms.Padding(2,0,0,8); $pSettings.Controls.Add($profileDescription)
+$pSettings.Controls.Add((New-SectionLabel 'Системные изменения' $rowW))
+$initialSecurity = Get-WinUPProfile -Name $script:SelectedProfile
+$securitySaved = $script:SavedSecurityOptions
+$chkDisableDefender = New-ToggleRow 'Отключить Защитник Windows' 'Снижает защиту системы. По умолчанию выключено.' ([bool]$initialSecurity.DisableDefender) $true $rowW
+$chkDisableUpdates = New-ToggleRow 'Отключить автоматические обновления Windows' 'Вы не будете автоматически получать исправления безопасности.' ([bool]$initialSecurity.DisableUpdates) $true $rowW
+$chkDisableServices = New-ToggleRow 'Отключить выбранные службы Windows' 'Некоторые функции Windows, Xbox, геолокация и отчёты могут перестать работать.' ([bool]$initialSecurity.DisableServices) $true $rowW
+$chkRemoveBloat = New-ToggleRow 'Удалить встроенные приложения Windows' 'Удаление может затронуть приложения, которыми вы пользуетесь.' ([bool]$initialSecurity.RemoveBloat) $true $rowW
+foreach ($pair in @(
+    @{Key='DisableDefender';Control=$chkDisableDefender},
+    @{Key='DisableUpdates';Control=$chkDisableUpdates},
+    @{Key='DisableServices';Control=$chkDisableServices},
+    @{Key='RemoveBloat';Control=$chkRemoveBloat}
+)) {
+    $savedProperty = if ($securitySaved) { $securitySaved.PSObject.Properties[$pair.Key] } else { $null }
+    if ($savedProperty) { $pair.Control.Checked=[bool]$savedProperty.Value }
+    $pair.Control.Add_CheckedChanged({ Update-Preview })
+    $pSettings.Controls.Add($pair.Control)
+}
+$cmbProfile.Add_SelectedIndexChanged({
+    if (-not $cmbProfile.SelectedItem) { return }
+    $preset = Get-WinUPProfile -Name $cmbProfile.SelectedItem.Name
+    $profileDescription.Text=$preset.Description
+    $chkDisableDefender.Checked=$preset.DisableDefender
+    $chkDisableUpdates.Checked=$preset.DisableUpdates
+    $chkDisableServices.Checked=$preset.DisableServices
+    $chkRemoveBloat.Checked=$preset.RemoveBloat
+    Update-Preview
+})
+Add-Spacer $pSettings 20
+
+# ---- Раздел «История» ----
+$pHistory = New-Page 'history'
+Add-PageTitle $pHistory 'История операций' 'Последние запуски WinUP сохраняются локально на этом компьютере.'
+$lstHistory = New-Object Windows.Forms.ListBox
+$lstHistory.Width=$rowW; $lstHistory.Height=230; $lstHistory.DisplayMember='Display'
+$lstHistory.Margin=New-Object Windows.Forms.Padding(2,6,0,8)
+$pHistory.Controls.Add($lstHistory)
+$script:historyDetail = New-Object Windows.Forms.Label
+$script:historyDetail.Text='Выберите запуск, чтобы посмотреть подробности.'
+$script:historyDetail.Tag='sub'; $script:historyDetail.AutoSize=$true; $script:historyDetail.MaximumSize=New-Object Drawing.Size($rowW,0)
+$script:historyDetail.Margin=New-Object Windows.Forms.Padding(2,2,0,8); $pHistory.Controls.Add($script:historyDetail)
+$historyActions = New-Object Windows.Forms.FlowLayoutPanel
+$historyActions.FlowDirection='LeftToRight'; $historyActions.WrapContents=$false; $historyActions.AutoSize=$true
+$historyActions.Margin=New-Object Windows.Forms.Padding(0,2,0,8)
+$btnOpenHistoryLog = New-Object Windows.Forms.Button
+$btnOpenHistoryLog.Text='Открыть подробный лог'; $btnOpenHistoryLog.AutoSize=$true; $btnOpenHistoryLog.FlatStyle='Flat'; $btnOpenHistoryLog.Cursor='Hand'; $btnOpenHistoryLog.Enabled=$false
+$btnOpenHistoryReport = New-Object Windows.Forms.Button
+$btnOpenHistoryReport.Text='Открыть HTML-отчёт'; $btnOpenHistoryReport.AutoSize=$true; $btnOpenHistoryReport.FlatStyle='Flat'; $btnOpenHistoryReport.Cursor='Hand'; $btnOpenHistoryReport.Enabled=$false
+$historyActions.Controls.Add($btnOpenHistoryLog); $historyActions.Controls.Add($btnOpenHistoryReport)
+$pHistory.Controls.Add($historyActions)
+$script:SelectedHistoryEntry = $null
+$lstHistory.Add_SelectedIndexChanged({
+    $script:SelectedHistoryEntry = $lstHistory.SelectedItem
+    if ($script:SelectedHistoryEntry) {
+        $entry=$script:SelectedHistoryEntry
+        $counts=$entry.Counts
+        $countText = if ($counts) { "OK $($counts.OK) · пропущено $($counts.SKIP) · предупреждения $($counts.WARN) · ошибки $($counts.FAIL)" } else { 'Нет подробной статистики' }
+        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + [Environment]::NewLine + 'Лог: ' + $entry.LogPath + [Environment]::NewLine + 'Отчёт: ' + $entry.ReportPath
+        $btnOpenHistoryLog.Enabled=[bool]($entry.LogPath -and (Test-Path -LiteralPath $entry.LogPath))
+        $btnOpenHistoryReport.Enabled=[bool]($entry.ReportPath -and (Test-Path -LiteralPath $entry.ReportPath))
+    }
+})
+$btnOpenHistoryLog.Add_Click({
+    $entry=$script:SelectedHistoryEntry
+    if ($entry -and $entry.LogPath -and (Test-Path -LiteralPath $entry.LogPath)) { Start-Process -FilePath $entry.LogPath }
+    elseif ($entry) { [Windows.Forms.MessageBox]::Show($form,'Файл лога не найден на этом компьютере.','История','OK','Information') | Out-Null }
+})
+$btnOpenHistoryReport.Add_Click({
+    $entry=$script:SelectedHistoryEntry
+    if ($entry -and $entry.ReportPath -and (Test-Path -LiteralPath $entry.ReportPath)) { Start-Process -FilePath $entry.ReportPath }
+    elseif ($entry) { [Windows.Forms.MessageBox]::Show($form,'HTML-отчёт не найден на этом компьютере.','История','OK','Information') | Out-Null }
+})
+$lstHistory.Add_DoubleClick({ $btnOpenHistoryLog.PerformClick() })
+foreach ($entry in (Get-WinUPHistory -Limit 100)) {
+    $displayDate = try { ([datetime]$entry.FinishedAt).ToString('dd.MM.yyyy HH:mm') } catch { 'дата неизвестна' }
+    $statusText = switch ($entry.Status) {
+        'Completed' { 'Завершено' }
+        'CompletedWithWarnings' { 'Завершено с предупреждениями' }
+        'CompletedWithErrors' { 'Завершено с ошибками' }
+        'Cancelled' { 'Отменено' }
+        'Failed' { 'Ошибка' }
+        default { [string]$entry.Status }
+    }
+    $modeText = switch ($entry.Mode) { 'all' {'Всё'} 'apps' {'Программы'} 'optimize' {'Оптимизация'} 'stress' {'Стресс-тест'} default {[string]$entry.Mode} }
+    $profileText = switch ($entry.Profile) { 'safe' {'Безопасный'} 'balanced' {'Сбалансированный'} 'advanced' {'Расширенный'} default {[string]$entry.Profile} }
+    $entry | Add-Member -NotePropertyName DisplayStatus -NotePropertyValue $statusText -Force
+    $entry | Add-Member -NotePropertyName DisplayMode -NotePropertyValue $modeText -Force
+    $entry | Add-Member -NotePropertyName DisplayProfile -NotePropertyValue $profileText -Force
+    $entry | Add-Member -NotePropertyName Display -NotePropertyValue ("$displayDate  ·  $statusText  ·  $modeText  ·  $($entry.Summary)") -Force
+    [void]$lstHistory.Items.Add($entry)
+}
+
 # ---- Раздел «Что будет» ----
 $pPrev = New-Page 'prev'
 Add-PageTitle $pPrev 'Что будет сделано' 'Список шагов для выбранного режима'
@@ -2172,6 +2392,22 @@ $prev.Multiline=$true; $prev.ReadOnly=$true; $prev.ScrollBars='Vertical'; $prev.
 $prev.BorderStyle='FixedSingle'; $prev.Width=$rowW; $prev.Height=400; $prev.Font=New-Object Drawing.Font('Segoe UI',9.5)
 $prev.Margin=New-Object Windows.Forms.Padding(2,4,0,0)
 $pPrev.Controls.Add($prev)
+
+function Save-WinUPUiSettings {
+    $profileName = if ($cmbProfile.SelectedItem) { [string]$cmbProfile.SelectedItem.Name } else { $script:SelectedProfile }
+    $selectedIds = @($script:AppChecks.Keys | Where-Object { $script:AppChecks[$_].Checked })
+    $security = @{
+        DisableDefender=[bool]$chkDisableDefender.Checked
+        DisableUpdates=[bool]$chkDisableUpdates.Checked
+        DisableServices=[bool]$chkDisableServices.Checked
+        RemoveBloat=[bool]$chkRemoveBloat.Checked
+    }
+    $script:SelectedProfile = $profileName
+    $script:CurrentSecurityOptions = $security
+    Save-WinUPSettings -Profile $profileName -SelectedAppIds $selectedIds -Theme $script:ThemeName -SecurityOptions $security | Out-Null
+}
+
+$form.Add_FormClosing({ try { Save-WinUPUiSettings } catch {} })
 
 # Раскладка — абсолютными координатами (окно фиксированного размера): меню слева,
 # контент справа, нижняя панель во всю ширину. Без Dock, чтобы исключить любые
@@ -2183,10 +2419,10 @@ $form.ClientSize = New-Object Drawing.Size(884, 648)
 # Какие шаги включены в выбранном режиме (с учётом настроек $Do... в начале файла)
 function Get-ModeFlags([string]$Mode, [bool]$Stress) {
     $f = [ordered]@{
-        RestorePoint = $DoRestorePoint;  DisableDefender = $DoDisableDefender; DisableServices = $DoDisableServices
-        RemoveBloat  = $DoRemoveBloat;   InstallApps     = $DoInstallApps;     InstallOffice   = $DoInstallOffice
-        UpdateDrivers = $DoUpdateDrivers; GpuDriver      = $DoGpuDriver;       MaxDisplay      = $DoMaxDisplay
-        DisableUpdates = $DoDisableUpdates; StressTest   = $Stress
+        RestorePoint = $DoRestorePoint;  DisableDefender = [bool]$chkDisableDefender.Checked; DisableServices = [bool]$chkDisableServices.Checked
+        RemoveBloat  = [bool]$chkRemoveBloat.Checked; InstallApps = $DoInstallApps; InstallOffice = $DoInstallOffice
+        UpdateDrivers = $DoUpdateDrivers; GpuDriver = $DoGpuDriver; MaxDisplay = $DoMaxDisplay
+        DisableUpdates = [bool]$chkDisableUpdates.Checked; StressTest = $Stress
         GameTweaks = $DoGameTweaks; ComfortTweaks = $DoComfortTweaks; PowerPlan = $DoPowerPlan
         Region = $DoRegion; DefaultApps = $DoDefaultApps; OneDriveEdge = $DoOneDriveEdge; DisableAI = $DoDisableAI
         StartupCleanup = $DoStartupCleanup; Cleanup = $DoCleanup; Optimize = $DoOptimize
@@ -2240,7 +2476,14 @@ function Get-StepList {
     if ($f.DisableDefender) { $steps += '• Отключение Защитника, SmartScreen и запросов UAC' }
     if ($f.DisableServices) { $steps += '• Отключение ненужных служб, телеметрии и рекламы' }
     if ($f.RemoveBloat)     { $steps += '• Удаление встроенного мусора (Clipchamp, Новости, Teams...)' }
-    if ($f.InstallApps)     { $steps += '• Установка программ: ' + (($Apps | ForEach-Object { ($_.Name -split ' \(')[0] }) -join ', ') }
+    if ($f.InstallApps) {
+        $chosenApps = @($Apps | Where-Object { -not $script:AppChecks.ContainsKey($_.Id) -or $script:AppChecks[$_.Id].Checked })
+        if ($chosenApps.Count) {
+            $steps += '• Установка программ: ' + (($chosenApps | ForEach-Object { ($_.Name -split ' \(')[0] }) -join ', ')
+        } else {
+            $steps += '• Программы не выбраны — установка приложений будет пропущена'
+        }
+    }
     if ($f.InstallOffice)   { $steps += '• Установка Microsoft Office: ' + ($OfficeApps -join ', ') }
     if ($f.UpdateDrivers)   { $steps += '• Обновление драйверов через Центр обновления' }
     if ($f.GpuDriver)       { $steps += '• Драйвер видеокарты с сайта NVIDIA / AMD / Intel' }
@@ -2290,10 +2533,36 @@ $btnStart.Add_Click({
     $mode  = $script:SelMode
     $warn = @('ВО ВРЕМЯ РАБОТЫ НЕ ПЕРЕЗАГРУЖАЙТЕ И НЕ ВЫКЛЮЧАЙТЕ КОМПЬЮТЕР.')
     switch ($mode) {
-        'all'      { $warn += 'Обычно это занимает 20–60 минут. Нужен интернет.'; $warn += 'После настройки компьютер останется без антивируса и обновлений Windows.' }
+        'all'      { $warn += 'Обычно это занимает 20–60 минут. Нужен интернет.' }
         'apps'     { $warn += 'Обычно это занимает 10–30 минут. Нужен интернет.' }
         'stress'   { $warn += 'Это займёт около 10–15 минут. Нужен интернет, чтобы скачать тесты.' }
         'optimize' { $warn += 'Обычно это занимает 3–10 минут. Интернет не обязателен.'; if ($OptOptions.SfcDism) { $warn += 'Проверка системных файлов добавит ещё 5–15 минут.' } }
+    }
+    if ($mode -eq 'all') {
+        if ($chkDisableDefender.Checked) { $warn += 'Защитник Windows будет отключён.' } else { $warn += 'Защитник Windows останется включённым.' }
+        if ($chkDisableUpdates.Checked) { $warn += 'Автоматические обновления Windows будут отключены.' } else { $warn += 'Автоматические обновления Windows останутся включёнными.' }
+    }
+    $optimizeActive = ($mode -eq 'optimize') -or ($mode -eq 'all' -and [bool]$chkOptimize.Checked)
+    $riskFlags = @{
+        DisableDefender=($mode -eq 'all' -and [bool]$chkDisableDefender.Checked)
+        DisableUpdates=($mode -eq 'all' -and [bool]$chkDisableUpdates.Checked)
+        DisableServices=($mode -in 'all','optimize' -and [bool]$chkDisableServices.Checked)
+        RemoveBloat=($mode -in 'all','optimize' -and [bool]$chkRemoveBloat.Checked)
+        ExtraServices=($optimizeActive -and [bool]$script:optChecks['ExtraServices'].Checked)
+        OneDriveRemove=($optimizeActive -and [bool]$script:optChecks['OneDriveRemove'].Checked)
+        OldDrivers=($optimizeActive -and [bool]$script:optChecks['OldDrivers'].Checked)
+        PrivacyHandover=($optimizeActive -and [bool]$script:optChecks['PrivacyHandover'].Checked)
+        Hibernate=($optimizeActive -and [bool]$script:optChecks['Hibernate'].Checked)
+        ResetBase=($optimizeActive -and [bool]$script:optChecks['ResetBase'].Checked)
+    }
+    $riskItems = @(Get-WinUPRiskItems -Flags $riskFlags)
+    if ($riskItems.Count) {
+        $riskText = ($riskItems | ForEach-Object {
+            $reversible = if ($_.Reversible) { 'можно восстановить вручную' } else { 'необратимо / восстановление не гарантировано' }
+            "• $($_.Text) — $reversible"
+        }) -join "`n"
+        $riskPrompt = "Вы выбрали системные изменения с дополнительным риском:`n`n$riskText`n`nПродолжить? Отмена вернёт к настройкам без запуска операций."
+        if ([Windows.Forms.MessageBox]::Show($form,$riskPrompt,'Подтверждение системных изменений','OKCancel','Warning') -ne [Windows.Forms.DialogResult]::OK) { return }
     }
     if ($chk.Checked -and ($mode -eq 'all' -or $mode -eq 'apps' -or $mode -eq 'stress')) {
         $warn += 'Стресс-тест даёт полную нагрузку: компьютер будет греться и шуметь. Ноутбук подключите к зарядке.'
@@ -2320,7 +2589,11 @@ if ($form.Tag -ne 'start') {
     exit 0
 }
 Sync-OptOptions
+Save-WinUPUiSettings
 $Mode  = $script:SelMode
+$selectedAppIds = @($script:AppChecks.Keys | Where-Object { $script:AppChecks[$_].Checked })
+$Apps = @($Apps | Where-Object { $_.Id -in $selectedAppIds })
+if (-not $Apps.Count) { $DoInstallApps = $false }
 $DoOptimize = $chkOptimize.Checked
 $flags = Get-ModeFlags $Mode $chk.Checked
 $script:Reinstall = $chkReinstall.Enabled -and $chkReinstall.Checked
@@ -2396,9 +2669,23 @@ $script:ProgStep.Location=New-Object Drawing.Point(16,44); $script:ProgForm.Cont
 $script:ProgBar=New-Object Windows.Forms.ProgressBar; $script:ProgBar.Location=New-Object Drawing.Point(16,72); $script:ProgBar.Size=New-Object Drawing.Size(528,20)
 $script:ProgBar.Minimum=0; $script:ProgBar.Maximum=100; $script:ProgForm.Controls.Add($script:ProgBar)
 $script:ProgLog=New-Object Windows.Forms.TextBox; $script:ProgLog.Multiline=$true; $script:ProgLog.ReadOnly=$true; $script:ProgLog.ScrollBars='Vertical'
-$script:ProgLog.BorderStyle='FixedSingle'; $script:ProgLog.Location=New-Object Drawing.Point(16,104); $script:ProgLog.Size=New-Object Drawing.Size(528,350)
+$script:ProgLog.BorderStyle='FixedSingle'; $script:ProgLog.Location=New-Object Drawing.Point(16,104); $script:ProgLog.Size=New-Object Drawing.Size(528,300)
 $script:ProgLog.Font=New-Object Drawing.Font('Consolas',9); $script:ProgForm.Controls.Add($script:ProgLog)
+$script:CancelButton = New-Object Windows.Forms.Button
+$script:CancelButton.Text='Отменить операцию'; $script:CancelButton.SetBounds(394,418,150,34)
+$script:CancelButton.FlatStyle='Flat'; $script:CancelButton.Cursor='Hand'
+$script:CancelButton.Add_Click({
+    $answer = [Windows.Forms.MessageBox]::Show($script:ProgForm,'Текущий установщик или процесс будет остановлен. Он может оставить частично выполненную установку. Продолжить отмену?','Отмена операции','YesNo','Warning')
+    if ($answer -eq [Windows.Forms.DialogResult]::Yes) {
+        Request-WinUPCancellation
+        $script:CancelButton.Enabled=$false
+        $script:CancelButton.Text='Останавливаю...'
+        $script:ProgStep.Text='Останавливаю текущую задачу...'
+    }
+})
+$script:ProgForm.Controls.Add($script:CancelButton)
 $pt=$script:Theme; $script:ProgForm.BackColor=$pt.Bg; $pgHead.BackColor=[Drawing.Color]::Transparent; $pgHead.ForeColor=$pt.Fg
+$script:CancelButton.BackColor=$pt.Card; $script:CancelButton.ForeColor=$pt.Fg; $script:CancelButton.FlatAppearance.BorderColor=$pt.Border2; $script:CancelButton.FlatAppearance.MouseOverBackColor=$pt.Hover; $script:CancelButton.FlatAppearance.MouseDownBackColor=$pt.Card2
 $script:ProgStep.BackColor=[Drawing.Color]::Transparent; $script:ProgStep.ForeColor=$pt.SubFg; $script:ProgLog.BackColor=$pt.Panel; $script:ProgLog.ForeColor=$pt.Fg
 $script:ProgForm.Show(); [Windows.Forms.Application]::DoEvents()
 
@@ -4010,6 +4297,31 @@ $bundle = New-ReportBundle
 if ($bundle) {
     Write-Host ''
     Write-Host "Отчёт для разбора (один файл, удобно отправить): $bundle" -ForegroundColor Green
+}
+
+# История и HTML-отчёт формируются после всех операций, повторных установок и уборки.
+$ok   = @($Results | Where-Object Status -eq 'OK').Count
+$skip = @($Results | Where-Object Status -eq 'SKIP').Count
+$warn = @($Results | Where-Object Status -eq 'WARN')
+$fail = @($Results | Where-Object Status -eq 'FAIL')
+if (-not $script:HistoryRecorded) {
+    $runStatus = if ($fail.Count) { 'CompletedWithErrors' } elseif ($warn.Count) { 'CompletedWithWarnings' } else { 'Completed' }
+    $runFinished = (Get-Date).ToString('o')
+    $runSummary = "Успешно: $ok; пропущено: $skip; предупреждений: $($warn.Count); ошибок: $($fail.Count)"
+    $reportPath = ''
+    try {
+        $reportPath = New-WinUPRunReport -Run @{
+            Profile=$script:SelectedProfile; Mode=$Mode; Status=$runStatus
+            Summary=$runSummary; StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished; LogPath=$LogFile
+        } -Results @($Results) -ManualActions @($script:ManualActions)
+    } catch { Write-Log "Не удалось создать HTML-отчёт: $($_.Exception.Message)" }
+    Add-WinUPHistoryEntry @{
+        StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
+        Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
+        Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
+        Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
+    } | Out-Null
+    $script:HistoryRecorded = $true
 }
 
 Write-Host ''

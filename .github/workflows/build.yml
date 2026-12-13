@@ -5,12 +5,14 @@ name: Сборка .exe
 # По тегу vX.Y.Z — собирает и выкладывает архив в Releases.
 
 on:
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
     inputs:
       version:
-        description: "Версия из system/version.txt (например 0.1.2)"
+        description: "Версия из system/version.txt (например 0.2.0)"
         required: true
-        default: "0.1.2"
+        default: "0.2.0"
   push:
     tags: [ 'v*' ]
 
@@ -29,8 +31,20 @@ jobs:
         run: |
           if ("$env:GITHUB_REF" -like 'refs/tags/*') {
             $v = "$env:GITHUB_REF".Replace('refs/tags/v','')
-          } else {
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $v = "${{ github.event.inputs.version }}"
+          } else {
+            # Pull Request: версия берётся из единственного system/version.txt в checkout.
+            $versionFiles = @(
+              Get-ChildItem -Path . -Directory | ForEach-Object {
+                $versionFile = Join-Path $_.FullName 'windows-setup/system/version.txt'
+                if (Test-Path -LiteralPath $versionFile) {
+                  [pscustomobject]@{ Version = (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() }
+                }
+              }
+            )
+            if ($versionFiles.Count -ne 1) { throw "Ожидался один version.txt для PR; найдено: $($versionFiles.Count)" }
+            $v = $versionFiles[0].Version
           }
           $versionMatches = @(
             Get-ChildItem -Path . -Directory | ForEach-Object {
@@ -55,16 +69,31 @@ jobs:
         run: |
           $root = "${{ steps.ver.outputs.dir }}"
           $errorsFound = @()
-          Get-ChildItem -LiteralPath "$root/system" -Filter '*.ps1' -File -Recurse | ForEach-Object {
+          $files = @(
+            Get-ChildItem -LiteralPath "$root/system" -File -Recurse | Where-Object { $_.Extension -in '.ps1','.psm1' }
+            Get-ChildItem -LiteralPath "tests" -Filter '*.ps1' -File -Recurse
+          )
+          foreach ($file in $files) {
             $tokens = $null
             $parseErrors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$parseErrors)
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
             if ($parseErrors.Count -gt 0) {
               $errorsFound += $parseErrors | ForEach-Object { "$($_.Extent.File):$($_.Extent.StartLineNumber): $($_.Message)" }
             }
           }
           if ($errorsFound.Count -gt 0) { $errorsFound | Write-Error; throw 'PowerShell syntax validation failed.' }
           Write-Host 'PowerShell syntax validation passed.'
+
+      - name: Установить Pester 5
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force
+
+      - name: Функциональные тесты
+        shell: pwsh
+        run: |
+          Invoke-Pester -Path tests -CI -Output Detailed
 
       - name: Собрать .exe (PS2EXE)
         shell: pwsh
