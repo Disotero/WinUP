@@ -2664,6 +2664,7 @@ $script:CancelButton.Add_Click({
 })
 $script:ProgForm.Controls.Add($script:CancelButton)
 $pt=$script:Theme; $script:ProgForm.BackColor=$pt.Bg; $pgHead.BackColor=[Drawing.Color]::Transparent; $pgHead.ForeColor=$pt.Fg
+$script:CancelButton.BackColor=$pt.Card; $script:CancelButton.ForeColor=$pt.Fg; $script:CancelButton.FlatAppearance.BorderColor=$pt.Border2; $script:CancelButton.FlatAppearance.MouseOverBackColor=$pt.Hover; $script:CancelButton.FlatAppearance.MouseDownBackColor=$pt.Card2
 $script:ProgStep.BackColor=[Drawing.Color]::Transparent; $script:ProgStep.ForeColor=$pt.SubFg; $script:ProgLog.BackColor=$pt.Panel; $script:ProgLog.ForeColor=$pt.Fg
 $script:ProgForm.Show(); [Windows.Forms.Application]::DoEvents()
 
