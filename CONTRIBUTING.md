@@ -5,7 +5,7 @@
 Нужны Windows 11 и PowerShell 5.1+.
 
 - Точки входа — `.bat` в `0.1.1/windows-setup/` (сами запрашивают права администратора).
-- Основная логика — `0.1.1/windows-setup/system/win11-setup.ps1`; перенос данных — `data-transfer.ps1`.
+- Основная логика — `0.1.1/windows-setup/system/win11-setup.ps1`; перенос данных — `0.1.1/windows-setup/system/data-transfer.ps1`. Версия сборки задаётся в `0.1.1/windows-setup/system/version.txt`.
 - Все настройки (список программ, службы, опции оптимизации, стресс-тест) — в начале `win11-setup.ps1`.
 - Файлы сохраняйте в кодировке **UTF-8 с BOM**, иначе кириллица отображается некорректно.
 
