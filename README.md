@@ -77,7 +77,7 @@ WinUP/
 
 ## Сборка и выпуск новой версии
 
-Локально exe собирается скриптом `0.1.1/windows-setup/system/build-exe.ps1` (PS2EXE). На GitHub — классика: `git tag v0.1.2 && git push origin v0.1.2` → Actions соберёт и сделает Release сам. PowerShell 5.1 уже есть в Windows, так что для запуска из исходников подготовка не нужна вообще: клон → запуск `.bat`.
+Локально exe собирается скриптом `0.1.1/windows-setup/system/build-exe.ps1` (PS2EXE). Для следующего выпуска обновите `system/version.txt`, добавьте запись в CHANGELOG и отправьте тег вида `v0.1.3` (`git tag v0.1.3 && git push origin v0.1.3`). Actions проверит синтаксис PowerShell, соберёт оба лаунчера и опубликует ZIP. PowerShell 5.1 уже есть в Windows: клон → запуск `.bat`.
 
 ---
 
