@@ -2114,9 +2114,12 @@ $script:sideBar.Controls.Add($lblVer)
 
 # Пункты навигации
 $navDefs=@(
-    @{ Key='run';  Icon=[char]0x25B6; Label='Запуск' }
-    @{ Key='opt';  Icon=[char]0x2726; Label='Оптимизация' }
-    @{ Key='prev'; Icon=[char]0x2630; Label='Что будет' }
+    @{ Key='run';      Icon=[char]0x25B6; Label='Запуск' }
+    @{ Key='apps';     Icon=[char]0x25A6; Label='Программы' }
+    @{ Key='opt';      Icon=[char]0x2726; Label='Оптимизация' }
+    @{ Key='settings'; Icon=[char]0x2699; Label='Настройки' }
+    @{ Key='history';  Icon=[char]0x25F7; Label='История' }
+    @{ Key='prev';     Icon=[char]0x2630; Label='Что будет' }
 )
 $navY=80
 foreach ($nd in $navDefs) {
@@ -2219,6 +2222,34 @@ $lnk.Add_LinkClicked({
 })
 Add-Spacer $pRun 20
 
+# ---- Раздел «Программы» ----
+$pApps = New-Page 'apps'
+Add-PageTitle $pApps 'Программы' 'Выберите приложения для установки. Уже установленные пакеты автоматически пропускаются.'
+$script:AppChecks = @{}
+$appActions = New-Object Windows.Forms.FlowLayoutPanel
+$appActions.FlowDirection='LeftToRight'; $appActions.WrapContents=$false; $appActions.AutoSize=$true
+$appActions.Margin=New-Object Windows.Forms.Padding(0,4,0,8)
+$btnAppsAll = New-Object Windows.Forms.Button
+$btnAppsAll.Text='Выбрать все'; $btnAppsAll.AutoSize=$true; $btnAppsAll.FlatStyle='Flat'; $btnAppsAll.Cursor='Hand'
+$btnAppsNone = New-Object Windows.Forms.Button
+$btnAppsNone.Text='Снять все'; $btnAppsNone.AutoSize=$true; $btnAppsNone.FlatStyle='Flat'; $btnAppsNone.Cursor='Hand'
+$appActions.Controls.Add($btnAppsAll); $appActions.Controls.Add($btnAppsNone); $pApps.Controls.Add($appActions)
+$hasSavedAppSelection = $null -ne $script:WinUPSettings.SelectedAppIds
+$selectedSavedApps = @($script:WinUPSettings.SelectedAppIds)
+foreach ($app in $Apps) {
+    $row = New-Object Windows.Forms.Panel
+    $row.Width=$rowW; $row.Height=34; $row.Margin=New-Object Windows.Forms.Padding(0,1,0,1)
+    $cb = New-Object Windows.Forms.CheckBox
+    $cb.Text="$($app.Name)  ·  $($app.Id)"; $cb.Tag=$app.Id; $cb.AutoSize=$false
+    $cb.SetBounds(4,4,($rowW-8),26)
+    $cb.Checked=((-not $hasSavedAppSelection) -or ($app.Id -in $selectedSavedApps))
+    $cb.Font=New-Object Drawing.Font('Segoe UI',9.5); $cb.Add_CheckedChanged({ Update-Preview })
+    $row.Controls.Add($cb); $pApps.Controls.Add($row); $script:AppChecks[$app.Id]=$cb
+}
+$btnAppsAll.Add_Click({ foreach ($cb in $script:AppChecks.Values) { $cb.Checked=$true } })
+$btnAppsNone.Add_Click({ foreach ($cb in $script:AppChecks.Values) { $cb.Checked=$false } })
+Add-Spacer $pApps 20
+
 # ---- Раздел «Оптимизация» ----
 $pOpt = New-Page 'opt'
 Add-PageTitle $pOpt 'Оптимизация' 'Базовая очистка и безопасные настройки выполняются всегда. Ниже — дополнительные опции (по умолчанию выключены).'
@@ -2244,6 +2275,89 @@ $chkReset = New-ToggleRow '⚠ Предельное сжатие WinSxS (ResetBa
 $chkReset.Add_CheckedChanged({ Update-Preview })
 $pOpt.Controls.Add($chkReset); $script:optChecks['ResetBase']=$chkReset
 Add-Spacer $pOpt 24
+
+# ---- Раздел «Настройки» ----
+$pSettings = New-Page 'settings'
+Add-PageTitle $pSettings 'Настройки безопасности' 'Профиль задаёт стартовые значения. Опасные изменения отдельно подтверждаются перед запуском.'
+$profileLabel = New-Object Windows.Forms.Label
+$profileLabel.Text='Профиль оптимизации'; $profileLabel.AutoSize=$true; $profileLabel.Margin=New-Object Windows.Forms.Padding(2,8,0,2)
+$pSettings.Controls.Add($profileLabel)
+$cmbProfile = New-Object Windows.Forms.ComboBox
+$cmbProfile.DropDownStyle='DropDownList'; $cmbProfile.Width=280; $cmbProfile.Margin=New-Object Windows.Forms.Padding(2,2,0,8)
+[void]$cmbProfile.Items.Add([pscustomobject]@{ Name='safe'; Title='Безопасный' })
+[void]$cmbProfile.Items.Add([pscustomobject]@{ Name='balanced'; Title='Сбалансированный' })
+[void]$cmbProfile.Items.Add([pscustomobject]@{ Name='advanced'; Title='Расширенный' })
+$cmbProfile.DisplayMember='Title'
+$profileItem = @($cmbProfile.Items | Where-Object { $_.Name -eq $script:SelectedProfile }) | Select-Object -First 1
+$cmbProfile.SelectedItem=$profileItem
+$pSettings.Controls.Add($cmbProfile)
+$profileDescription = New-Object Windows.Forms.Label
+$profileDescription.Text=(Get-WinUPProfile -Name $script:SelectedProfile).Description
+$profileDescription.Tag='sub'; $profileDescription.AutoSize=$true; $profileDescription.MaximumSize=New-Object Drawing.Size($rowW,0)
+$profileDescription.Margin=New-Object Windows.Forms.Padding(2,0,0,8); $pSettings.Controls.Add($profileDescription)
+$pSettings.Controls.Add((New-SectionLabel 'Системные изменения' $rowW))
+$initialSecurity = Get-WinUPProfile -Name $script:SelectedProfile
+$securitySaved = $script:SavedSecurityOptions
+$chkDisableDefender = New-ToggleRow 'Отключить Защитник Windows' 'Снижает защиту системы. По умолчанию выключено.' ([bool]$initialSecurity.DisableDefender) $true $rowW
+$chkDisableUpdates = New-ToggleRow 'Отключить автоматические обновления Windows' 'Вы не будете автоматически получать исправления безопасности.' ([bool]$initialSecurity.DisableUpdates) $true $rowW
+$chkDisableServices = New-ToggleRow 'Отключить выбранные службы Windows' 'Некоторые функции Windows, Xbox, геолокация и отчёты могут перестать работать.' ([bool]$initialSecurity.DisableServices) $true $rowW
+$chkRemoveBloat = New-ToggleRow 'Удалить встроенные приложения Windows' 'Удаление может затронуть приложения, которыми вы пользуетесь.' ([bool]$initialSecurity.RemoveBloat) $true $rowW
+foreach ($pair in @(
+    @{Key='DisableDefender';Control=$chkDisableDefender},
+    @{Key='DisableUpdates';Control=$chkDisableUpdates},
+    @{Key='DisableServices';Control=$chkDisableServices},
+    @{Key='RemoveBloat';Control=$chkRemoveBloat}
+)) {
+    $savedProperty = if ($securitySaved) { $securitySaved.PSObject.Properties[$pair.Key] } else { $null }
+    if ($savedProperty) { $pair.Control.Checked=[bool]$savedProperty.Value }
+    $pair.Control.Add_CheckedChanged({ Update-Preview })
+    $pSettings.Controls.Add($pair.Control)
+}
+$cmbProfile.Add_SelectedIndexChanged({
+    if (-not $cmbProfile.SelectedItem) { return }
+    $preset = Get-WinUPProfile -Name $cmbProfile.SelectedItem.Name
+    $profileDescription.Text=$preset.Description
+    $chkDisableDefender.Checked=$preset.DisableDefender
+    $chkDisableUpdates.Checked=$preset.DisableUpdates
+    $chkDisableServices.Checked=$preset.DisableServices
+    $chkRemoveBloat.Checked=$preset.RemoveBloat
+    Update-Preview
+})
+Add-Spacer $pSettings 20
+
+# ---- Раздел «История» ----
+$pHistory = New-Page 'history'
+Add-PageTitle $pHistory 'История операций' 'Последние запуски WinUP сохраняются локально на этом компьютере.'
+$lstHistory = New-Object Windows.Forms.ListBox
+$lstHistory.Width=$rowW; $lstHistory.Height=230; $lstHistory.DisplayMember='Display'
+$lstHistory.Margin=New-Object Windows.Forms.Padding(2,6,0,8)
+$pHistory.Controls.Add($lstHistory)
+$script:historyDetail = New-Object Windows.Forms.Label
+$script:historyDetail.Text='Выберите запуск, чтобы посмотреть подробности.'
+$script:historyDetail.Tag='sub'; $script:historyDetail.AutoSize=$true; $script:historyDetail.MaximumSize=New-Object Drawing.Size($rowW,0)
+$script:historyDetail.Margin=New-Object Windows.Forms.Padding(2,2,0,8); $pHistory.Controls.Add($script:historyDetail)
+$btnOpenHistoryLog = New-Object Windows.Forms.Button
+$btnOpenHistoryLog.Text='Открыть подробный лог'; $btnOpenHistoryLog.AutoSize=$true; $btnOpenHistoryLog.FlatStyle='Flat'; $btnOpenHistoryLog.Cursor='Hand'
+$pHistory.Controls.Add($btnOpenHistoryLog)
+$script:SelectedHistoryEntry = $null
+$lstHistory.Add_SelectedIndexChanged({
+    $script:SelectedHistoryEntry = $lstHistory.SelectedItem
+    if ($script:SelectedHistoryEntry) {
+        $entry=$script:SelectedHistoryEntry
+        $script:historyDetail.Text='Статус: ' + $entry.Status + [Environment]::NewLine + 'Профиль: ' + $entry.Profile + ' · режим: ' + $entry.Mode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + 'Лог: ' + $entry.LogPath
+    }
+})
+$btnOpenHistoryLog.Add_Click({
+    $entry=$script:SelectedHistoryEntry
+    if ($entry -and $entry.LogPath -and (Test-Path -LiteralPath $entry.LogPath)) { Start-Process -FilePath $entry.LogPath }
+    elseif ($entry) { [Windows.Forms.MessageBox]::Show($form,'Файл лога не найден на этом компьютере.','История','OK','Information') | Out-Null }
+})
+$lstHistory.Add_DoubleClick({ $btnOpenHistoryLog.PerformClick() })
+foreach ($entry in (Get-WinUPHistory -Limit 100)) {
+    $displayDate = try { ([datetime]$entry.FinishedAt).ToString('dd.MM.yyyy HH:mm') } catch { 'дата неизвестна' }
+    $entry | Add-Member -NotePropertyName Display -NotePropertyValue ("$displayDate  ·  $($entry.Status)  ·  $($entry.Mode)  ·  $($entry.Summary)") -Force
+    [void]$lstHistory.Items.Add($entry)
+}
 
 # ---- Раздел «Что будет» ----
 $pPrev = New-Page 'prev'
