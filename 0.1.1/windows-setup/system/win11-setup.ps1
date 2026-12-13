@@ -411,6 +411,7 @@ function Clear-Spinner {
 # Номер шага считается сам: «шаг N из M» (M — сколько шагов включено в выбранном режиме)
 $script:StepNo = 0
 function Write-Step([string]$Title) {
+    if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
     Clear-Spinner
     $n = ''
     if ($Title -ne 'ИТОГ') { $script:StepNo++; $n = $script:StepNo; $Title = "$n. $Title" }
@@ -549,6 +550,24 @@ function Receive-TaskLines($Task) {
     }
 }
 
+function Stop-WinUPTaskInternal($Task) {
+    if (-not $Task) { return }
+    if ($Task.Kind -eq 'process') {
+        try {
+            if (-not $Task.Proc.HasExited) {
+                try { Start-Process taskkill.exe -ArgumentList "/PID $($Task.Proc.Id) /T /F" -WindowStyle Hidden -Wait } catch {}
+                try { if (-not $Task.Proc.HasExited) { $Task.Proc.Kill() } } catch {}
+                try { $Task.Proc.WaitForExit(5000) } catch {}
+            }
+        } catch {}
+    } else {
+        try { $Task.PS.Stop() } catch {}
+        try { $Task.PS.Dispose() } catch {}
+        try { $Task.PS.Runspace.Dispose() } catch {}
+    }
+    try { [void]$script:BgTasks.Remove($Task) } catch {}
+}
+
 # Ждёт задачу, показывая индикатор. Возвращает результат скрипта или код выхода программы.
 # -TimeoutSec: через сколько секунд принудительно закрыть программу (вместе со всеми её окнами)
 # -KillNames:  имена процессов, которые нужно закрыть после задачи (окна, оставшиеся после программы)
@@ -556,6 +575,13 @@ function Wait-Task($Task, [int]$TimeoutSec = 0, [string[]]$KillNames = @()) {
     $frame = 0
     $Task | Add-Member -NotePropertyName TimedOut -NotePropertyValue $false -Force
     while (-not (Test-TaskDone $Task)) {
+        if (Test-WinUPCancellationRequested) {
+            Write-Log 'Запрошена отмена: останавливаю текущую задачу и фоновые процессы.'
+            foreach ($runningTask in @($script:BgTasks)) { Stop-WinUPTaskInternal $runningTask }
+            Stop-WinUPTaskInternal $Task
+            Clear-Spinner
+            throw [System.OperationCanceledException]::new('Операция остановлена пользователем. Установщик мог не завершить текущую транзакцию.')
+        }
         if ($TimeoutSec -and $Task.Kind -eq 'process' -and $Task.Timer.Elapsed.TotalSeconds -gt $TimeoutSec) {
             if (-not $Task.TimedOut) {
                 $Task.TimedOut = $true
@@ -1973,6 +1999,10 @@ function Recolor-Labels($parent,$t) {
             $c.ForeColor = if ($c.Tag -eq 'danger') { $t.Danger } elseif ($c.Tag -eq 'sub' -or $c.Tag -eq 'section') { $t.SubFg } else { $t.Fg }
         } elseif ($n -eq 'LinkLabel') {
             $c.BackColor=[Drawing.Color]::Transparent; $c.LinkColor=$t.Accent; $c.ActiveLinkColor=$t.AccentHover; $c.ForeColor=$t.SubFg
+        } elseif ($n -eq 'CheckBox' -or $n -eq 'RadioButton') {
+            $c.BackColor=$t.Bg; $c.ForeColor=$t.Fg
+        } elseif ($n -eq 'ListBox' -or $n -eq 'ComboBox') {
+            $c.BackColor=$t.Card; $c.ForeColor=$t.Fg
         }
         if ($c.Controls.Count) { Recolor-Labels $c $t }
     }
