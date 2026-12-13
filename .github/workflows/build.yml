@@ -1,16 +1,16 @@
 name: Сборка .exe
 
 # Собирает .exe-лаунчеры на Windows-раннере GitHub.
-# Вручную (Actions → Run workflow) — кладёт .exe в артефакты запуска.
-# По тегу vX.Y.Z — собирает и выкладывает .exe в Releases.
+# Вручную (Actions → Run workflow) — кладёт архив в артефакты запуска.
+# По тегу vX.Y.Z — собирает и выкладывает архив в Releases.
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Папка версии (например 0.1.1)"
+        description: "Версия из system/version.txt (например 0.1.2)"
         required: true
-        default: "0.1.1"
+        default: "0.1.2"
   push:
     tags: [ 'v*' ]
 
@@ -23,14 +23,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Определить версию и путь
+      - name: Найти исходники и определить версию
         id: ver
         shell: pwsh
         run: |
-          if ("$env:GITHUB_REF" -like 'refs/tags/*') { $v = "$env:GITHUB_REF".Replace('refs/tags/v','') }
-          else { $v = "${{ github.event.inputs.version }}" }
-          "version=$v"            >> $env:GITHUB_OUTPUT
-          "dir=$v/windows-setup"  >> $env:GITHUB_OUTPUT
+          if ("$env:GITHUB_REF" -like 'refs/tags/*') {
+            $v = "$env:GITHUB_REF".Replace('refs/tags/v','')
+          } else {
+            $v = "${{ github.event.inputs.version }}"
+          }
+          $versionMatches = @(
+            Get-ChildItem -Path . -Directory | ForEach-Object {
+              $candidate = Join-Path $_.FullName 'windows-setup'
+              $versionFile = Join-Path $candidate 'system/version.txt'
+              if (Test-Path -LiteralPath $versionFile) {
+                $candidateVersion = (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim()
+                if ($candidateVersion -eq $v) {
+                  [pscustomobject]@{ Version = $candidateVersion; Directory = "$($_.Name)/windows-setup" }
+                }
+              }
+            }
+          )
+          if ($versionMatches.Count -ne 1) {
+            throw "Ожидался ровно один каталог windows-setup с version.txt=$v; найдено: $($versionMatches.Count)"
+          }
+          "version=$v"                    >> $env:GITHUB_OUTPUT
+          "dir=$($versionMatches[0].Directory)"  >> $env:GITHUB_OUTPUT
+
+      - name: Проверить синтаксис PowerShell
+        shell: pwsh
+        run: |
+          $root = "${{ steps.ver.outputs.dir }}"
+          $errorsFound = @()
+          Get-ChildItem -LiteralPath "$root/system" -Filter '*.ps1' -File -Recurse | ForEach-Object {
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count -gt 0) {
+              $errorsFound += $parseErrors | ForEach-Object { "$($_.Extent.File):$($_.Extent.StartLineNumber): $($_.Message)" }
+            }
+          }
+          if ($errorsFound.Count -gt 0) { $errorsFound | Write-Error; throw 'PowerShell syntax validation failed.' }
+          Write-Host 'PowerShell syntax validation passed.'
 
       - name: Собрать .exe (PS2EXE)
         shell: pwsh
@@ -40,20 +74,17 @@ jobs:
           Import-Module ps2exe
           $root = "${{ steps.ver.outputs.dir }}"
           $sys  = "$root/system"
-          # Версия .exe — единый источник: system/version.txt (его же читает локальный build-exe.ps1)
           $pv   = (Get-Content "$sys/version.txt" -TotalCount 1).Trim() + '.0'
-          Invoke-ps2exe -inputFile "$sys/launcher-setup.ps1"    -outputFile "$root/Настройка Windows.exe" `
-              -iconFile "$sys/icon.ico"    -requireAdmin -noConsole -noOutput -noError -title 'WinUP'          -company 'DISOTERO' -product 'WinUP' -version $pv
+          Invoke-ps2exe -inputFile "$sys/launcher-setup.ps1" -outputFile "$root/Настройка Windows.exe" `
+              -iconFile "$sys/icon.ico" -requireAdmin -noConsole -noOutput -noError -title 'WinUP' -company 'DISOTERO' -product 'WinUP' -version $pv
           Invoke-ps2exe -inputFile "$sys/launcher-transfer.ps1" -outputFile "$root/Перенос данных.exe" `
               -iconFile "$sys/icon-db.ico" -requireAdmin -noConsole -noOutput -noError -title 'Перенос данных' -company 'DISOTERO' -product 'WinUP' -version $pv
           if (-not (Test-Path "$root/Настройка Windows.exe")) { throw "Настройка Windows.exe не собрался" }
-          if (-not (Test-Path "$root/Перенос данных.exe"))    { throw "Перенос данных.exe не собрался" }
+          if (-not (Test-Path "$root/Перенос данных.exe")) { throw "Перенос данных.exe не собрался" }
 
       - name: Упаковать архив (весь каталог)
         shell: pwsh
         run: |
-          # Лаунчеры (.exe/.bat) ищут system\*.ps1 рядом с собой, поэтому в релиз кладём ВЕСЬ
-          # каталог windows-setup (.bat + .exe + system\), а не голые .exe — иначе «Не найден файл».
           Compress-Archive -Path "${{ steps.ver.outputs.dir }}" -DestinationPath "WinUP-${{ steps.ver.outputs.version }}.zip" -Force
 
       - name: Артефакт сборки
@@ -66,6 +97,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          # Только архив: голый .exe без папки system\ не запускается, а GitHub ещё и вырезает
-          # кириллицу из имён ассетов («Настройка Windows.exe» → «Windows.exe»). Всё в zip.
           files: WinUP-${{ steps.ver.outputs.version }}.zip

@@ -634,6 +634,8 @@ function Style-Btn($b, [bool]$primary) {
     $b.FlatStyle='Flat'; $b.Cursor='Hand'
     if ($primary) { $b.Font=New-Object Drawing.Font('Segoe UI',10,[Drawing.FontStyle]::Bold); $script:dtPrimary += $b }
     else          { $b.Font=New-Object Drawing.Font('Segoe UI',10);                            $script:dtGhost   += $b }
+    $b.FlatAppearance.BorderSize=0
+    $b.FlatAppearance.MouseDownBackColor=[Drawing.Color]::FromArgb(34,56,69)
 }
 # Рекурсивная перекраска контролов под тему
 function Recolor-DT($parent,$t) {
@@ -657,11 +659,11 @@ function Apply-ThemeDT {
     $form.BackColor=$t.Bg
     if ($tabs) { $tabs.BackColor=$t.Bg }
     Recolor-DT $form $t
-    foreach ($b in $script:dtPrimary) { $b.BackColor=$t.Accent; $b.ForeColor=$t.AccentFg; $b.FlatAppearance.BorderSize=0; $b.FlatAppearance.MouseOverBackColor=$t.AccentHover }
-    foreach ($b in $script:dtGhost)   { $b.BackColor=$t.Card;  $b.ForeColor=$t.Fg;       $b.FlatAppearance.BorderSize=1; $b.FlatAppearance.BorderColor=$t.Border2; $b.FlatAppearance.MouseOverBackColor=$t.Hover }
+    foreach ($b in $script:dtPrimary) { $b.BackColor=$t.Accent; $b.ForeColor=$t.AccentFg; $b.FlatAppearance.BorderSize=0; $b.FlatAppearance.MouseOverBackColor=$t.AccentHover; $b.FlatAppearance.MouseDownBackColor=$t.AccentWeak }
+    foreach ($b in $script:dtGhost)   { $b.BackColor=$t.Card;  $b.ForeColor=$t.Fg;       $b.FlatAppearance.BorderSize=1; $b.FlatAppearance.BorderColor=$t.Border2; $b.FlatAppearance.MouseOverBackColor=$t.Hover; $b.FlatAppearance.MouseDownBackColor=$t.Border2 }
     if ($state)      { $state.BackColor=$t.Bg; $state.ForeColor=$t.SubFg }
     if ($logBox)     { $logBox.BackColor=$t.Card; $logBox.ForeColor=$t.Fg }
-    if ($btnThemeDT) { $btnThemeDT.BackColor=$t.Card; $btnThemeDT.ForeColor=$t.Fg; $btnThemeDT.FlatAppearance.BorderColor=$t.Border2; $btnThemeDT.FlatAppearance.MouseOverBackColor=$t.Hover }
+    if ($btnThemeDT) { $btnThemeDT.BackColor=$t.Card; $btnThemeDT.ForeColor=$t.Fg; $btnThemeDT.FlatAppearance.BorderColor=$t.Border2; $btnThemeDT.FlatAppearance.MouseOverBackColor=$t.Hover; $btnThemeDT.FlatAppearance.MouseDownBackColor=$t.Border2 }
     if ($tabs) { $tabs.Invalidate() }
 }
 
@@ -678,13 +680,15 @@ try {
 
 $tabs = New-Object Windows.Forms.TabControl
 $tabs.Dock = 'Top'; $tabs.Height = 410
-$tabs.DrawMode = 'OwnerDrawFixed'; $tabs.SizeMode = 'Fixed'; $tabs.ItemSize = New-Object Drawing.Size(178, 34)
+$tabs.DrawMode = 'OwnerDrawFixed'; $tabs.SizeMode = 'Fixed'; $tabs.HotTrack=$true; $tabs.ItemSize = New-Object Drawing.Size(178, 34)
 $tabs.Add_DrawItem({
     param($s,$e)
     try {
         $t=$script:tfTheme; $g=$e.Graphics; $g.SmoothingMode='AntiAlias'; $g.TextRenderingHint='ClearTypeGridFit'
         $idx=$e.Index; $rect=$s.GetTabRect($idx); $sel=($idx -eq $s.SelectedIndex)
-        $bb=New-Object Drawing.SolidBrush ($(if($sel){$t.Card}else{$t.Bg})); $g.FillRectangle($bb,$rect); $bb.Dispose()
+        $hot = (($e.State -band [Windows.Forms.DrawItemState]::HotLight) -ne 0)
+        $tabFill = if ($sel) { $t.Card } elseif ($hot) { $t.Hover } else { $t.Bg }
+        $bb=New-Object Drawing.SolidBrush $tabFill; $g.FillRectangle($bb,$rect); $bb.Dispose()
         if ($sel) { $ab=New-Object Drawing.SolidBrush $t.Accent; $g.FillRectangle($ab,($rect.Left+12),($rect.Bottom-3),($rect.Width-24),3); $ab.Dispose() }
         $sf=New-Object Drawing.StringFormat; $sf.Alignment='Center'; $sf.LineAlignment='Center'
         $fb=New-Object Drawing.SolidBrush ($(if($sel){$t.Fg}else{$t.SubFg}))
@@ -717,7 +721,7 @@ $btnThemeDT.Add_Click({
     Apply-ThemeDT
 })
 
-function New-Tab([string]$Title) { $t = New-Object Windows.Forms.TabPage; $t.Text = $Title; $t.Padding = '10,10,10,10'; $tabs.TabPages.Add($t); $t }
+function New-Tab([string]$Title) { $t = New-Object Windows.Forms.TabPage; $t.Text = $Title; $t.Padding = '10,10,10,10'; $t.AutoScroll=$true; $tabs.TabPages.Add($t); $t }
 function New-Button($Parent, [string]$Text, [int]$X, [int]$Y, [int]$W = 200) {
     $b = New-Object Windows.Forms.Button; $b.Text = $Text; $b.Location = "$X,$Y"; $b.Size = "$W,36"; $Parent.Controls.Add($b); $b
 }
@@ -738,14 +742,14 @@ function Get-DefaultTarget {
 $tSave = New-Tab 'Сохранить'
 New-Label $tSave 'Что сохранить (размеры считаются в фоне):' 10 10 | Out-Null
 $saveList = New-Object Windows.Forms.CheckedListBox
-$saveList.Location = '10,36'; $saveList.Size = '710,200'; $saveList.CheckOnClick = $true
+$saveList.Location = '10,36'; $saveList.Size = '710,200'; $saveList.Anchor='Top,Left,Right'; $saveList.CheckOnClick = $true
 $tSave.Controls.Add($saveList)
 $Cats = Get-Categories
 foreach ($c in $Cats) { [void]$saveList.Items.Add($c.Name, $c.Default) }
 New-Label $tSave 'Куда:' 10 250 | Out-Null
-$saveTarget = New-Object Windows.Forms.TextBox; $saveTarget.Location = '60,247'; $saveTarget.Size = '460,26'; $saveTarget.Text = (Get-DefaultTarget)
+$saveTarget = New-Object Windows.Forms.TextBox; $saveTarget.Location = '60,247'; $saveTarget.Size = '460,26'; $saveTarget.Anchor='Top,Left,Right'; $saveTarget.Text = (Get-DefaultTarget)
 $tSave.Controls.Add($saveTarget)
-$bBrowse = New-Button $tSave 'Выбрать...' 530 244 120; Style-Btn $bBrowse $false
+$bBrowse = New-Button $tSave 'Выбрать...' 530 244 120; $bBrowse.Anchor='Top,Right'; Style-Btn $bBrowse $false
 $bBrowse.Add_Click({ $p = Pick-Folder 'Куда сохранить (флешка или другой диск)'; if ($p) { $saveTarget.Text = $p } })
 $chkUpdate = New-Object Windows.Forms.CheckBox
 $chkUpdate.Text = 'Докопировать в прошлую копию (только новое и изменённое — быстрее)'
@@ -766,11 +770,11 @@ $bSave.Add_Click({
 # --- 2. Восстановить ---
 $tRest = New-Tab 'Восстановить'
 New-Label $tRest 'Выберите папку сохранения: «Перенос данных\<Имя>\<дата>» (или папку с именем — возьмётся последняя дата).' 10 10 | Out-Null
-$restPath = New-Object Windows.Forms.TextBox; $restPath.Location = '10,56'; $restPath.Size = '510,26'
+$restPath = New-Object Windows.Forms.TextBox; $restPath.Location = '10,56'; $restPath.Size = '510,26'; $restPath.Anchor='Top,Left,Right'
 $tRest.Controls.Add($restPath)
-$bPick = New-Button $tRest 'Выбрать...' 530 53 120; Style-Btn $bPick $false
+$bPick = New-Button $tRest 'Выбрать...' 530 53 120; $bPick.Anchor='Top,Right'; Style-Btn $bPick $false
 $restList = New-Object Windows.Forms.CheckedListBox
-$restList.Location = '10,94'; $restList.Size = '710,150'; $restList.CheckOnClick = $true
+$restList.Location = '10,94'; $restList.Size = '710,150'; $restList.Anchor='Top,Left,Right'; $restList.CheckOnClick = $true
 $tRest.Controls.Add($restList)
 $chkApps = New-Object Windows.Forms.CheckBox; $chkApps.Text = 'Также установить программы из сохранённого списка (нужен интернет, долго)'
 $chkApps.Location = '10,252'; $chkApps.AutoSize = $true; $tRest.Controls.Add($chkApps)
@@ -892,6 +896,12 @@ $timer.Add_Tick({
 $timer.Start()
 $form.Add_FormClosing({
     if ($Shared.Busy -and [Windows.Forms.MessageBox]::Show($form, 'Операция ещё идёт. Закрыть всё равно?', 'Перенос данных', 'YesNo', 'Warning') -ne 'Yes') { $_.Cancel = $true }
+})
+# Ширина вкладок подстраивается под окно: на минимальном размере не появляется
+# обрезанная последняя вкладка и не требуется прокручивать заголовки.
+$tabs.Add_SizeChanged({
+    $tabWidth = [math]::Max(130, [int](($tabs.ClientSize.Width - 8) / [math]::Max(1,$tabs.TabPages.Count)))
+    $tabs.ItemSize = New-Object Drawing.Size($tabWidth,34)
 })
 Write-LogLine 'INFO' "Пользователь: $env:USERNAME, компьютер: $env:COMPUTERNAME"
 Apply-ThemeDT
