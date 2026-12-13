@@ -130,11 +130,90 @@ function Add-WinUPHistoryEntry {
         Summary = [string]$Entry.Summary
         LogPath = [string]$Entry.LogPath
         Counts = if ($Entry.ContainsKey('Counts')) { $Entry['Counts'] } else { $null }
+        ReportPath = if ($Entry.ContainsKey('ReportPath')) { [string]$Entry['ReportPath'] } else { '' }
     }
     $line = ($record | ConvertTo-Json -Depth 8 -Compress) + [Environment]::NewLine
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::AppendAllText($file, $line, $utf8)
     return [pscustomobject]$record
+}
+
+function New-WinUPRunReport {
+    param(
+        [Parameter(Mandatory=$true)][hashtable]$Run,
+        [object[]]$Results = @(),
+        [string[]]$ManualActions = @()
+    )
+    $base = Join-Path (Get-WinUPDataDirectory) 'reports'
+    if (-not (Test-Path -LiteralPath $base)) { New-Item -ItemType Directory -Path $base -Force | Out-Null }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $file = Join-Path $base "WinUP-report-$stamp.html"
+    $encode = { param($value) [System.Net.WebUtility]::HtmlEncode([string]$value) }
+    $rows = foreach ($item in $Results) {
+        $status = [string]$item.Status
+        $statusText = switch ($status) { 'OK' {'Успешно'} 'SKIP' {'Пропущено'} 'WARN' {'Предупреждение'} 'FAIL' {'Ошибка'} default {$status} }
+        $statusClass = switch ($status) { 'OK' {'ok'} 'SKIP' {'skip'} 'WARN' {'warn'} 'FAIL' {'fail'} default {'skip'} }
+        $text = & $encode $item.Text
+        $details = & $encode $item.Details
+        "<tr><td><span class=""$statusClass"">$statusText</span></td><td>$text</td><td>$details</td></tr>"
+    }
+    $manual = foreach ($action in $ManualActions) { "<li>$(& $encode $action)</li>" }
+    if (-not $manual) { $manual = '<li>Нет дополнительных действий.</li>' }
+    if (-not $rows) { $rows = '<tr><td colspan="3">Нет записанных шагов.</td></tr>' }
+    $profile = & $encode $Run.Profile
+    $mode = & $encode $Run.Mode
+    $status = & $encode $Run.Status
+    $summary = & $encode $Run.Summary
+    $started = & $encode $Run.StartedAt
+    $finished = & $encode $Run.FinishedAt
+    $log = & $encode $Run.LogPath
+    $html = @"
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinUP — отчёт о запуске</title>
+<style>
+:root{color-scheme:dark;font-family:Segoe UI,Arial,sans-serif;background:#101318;color:#e8edf4}
+body{max-width:1100px;margin:36px auto;padding:0 22px}
+header,.panel{background:#191f28;border:1px solid #2b3441;border-radius:14px;padding:22px;margin-bottom:16px}
+h1{margin:0 0 8px;font-size:26px}p,small{color:#aab5c4}
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.meta div{background:#111720;border-radius:9px;padding:12px}.meta b{display:block;color:#aab5c4;font-size:12px;margin-bottom:5px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:11px;border-bottom:1px solid #2b3441;vertical-align:top}
+th{color:#aab5c4;font-size:12px;text-transform:uppercase}.ok{color:#70d69b}.skip{color:#aab5c4}.warn{color:#ffd27a}.fail{color:#ff8585}
+a{color:#8ab4ff;overflow-wrap:anywhere}
+@media(max-width:640px){body{margin:16px auto;padding:0 12px}th,td{padding:8px;font-size:13px}}
+</style>
+</head>
+<body>
+<header>
+<h1>WinUP — отчёт о запуске</h1>
+<p>Локальный отчёт. Данные не отправляются на сервер.</p>
+<div class="meta">
+<div><b>Результат</b>$status</div>
+<div><b>Профиль</b>$profile</div>
+<div><b>Режим</b>$mode</div>
+<div><b>Начало</b>$started</div>
+<div><b>Завершение</b>$finished</div>
+</div>
+</header>
+<section class="panel"><h2>Сводка</h2><p>$summary</p></section>
+<section class="panel"><h2>Изменения и операции</h2>
+<table><thead><tr><th>Статус</th><th>Операция</th><th>Подробности</th></tr></thead><tbody>
+$($rows -join [Environment]::NewLine)
+</tbody></table>
+</section>
+<section class="panel"><h2>Что сделать вручную</h2><ul>
+$($manual -join [Environment]::NewLine)
+</ul></section>
+<section class="panel"><h2>Подробный лог</h2><p>$log</p></section>
+</body></html>
+"@
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($file, $html, $utf8)
+    return $file
 }
 
 function Get-WinUPHistory {
@@ -153,4 +232,4 @@ function Reset-WinUPCancellation { $script:WinUPCancelRequested = $false }
 function Request-WinUPCancellation { $script:WinUPCancelRequested = $true }
 function Test-WinUPCancellationRequested { return [bool]$script:WinUPCancelRequested }
 
-Export-ModuleMember -Function Get-WinUPDataDirectory,Get-WinUPProfile,Get-WinUPSettings,Save-WinUPSettings,Get-WinUPRiskItems,Add-WinUPHistoryEntry,Get-WinUPHistory,Reset-WinUPCancellation,Request-WinUPCancellation,Test-WinUPCancellationRequested
+Export-ModuleMember -Function Get-WinUPDataDirectory,Get-WinUPProfile,Get-WinUPSettings,Save-WinUPSettings,Get-WinUPRiskItems,Add-WinUPHistoryEntry,New-WinUPRunReport,Get-WinUPHistory,Reset-WinUPCancellation,Request-WinUPCancellation,Test-WinUPCancellationRequested
