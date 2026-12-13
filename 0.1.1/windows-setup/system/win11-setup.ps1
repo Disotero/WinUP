@@ -2478,7 +2478,11 @@ function Get-StepList {
     if ($f.RemoveBloat)     { $steps += '• Удаление встроенного мусора (Clipchamp, Новости, Teams...)' }
     if ($f.InstallApps) {
         $chosenApps = @($Apps | Where-Object { -not $script:AppChecks.ContainsKey($_.Id) -or $script:AppChecks[$_.Id].Checked })
-        $steps += '• Установка программ: ' + (($chosenApps | ForEach-Object { ($_.Name -split ' \(')[0] }) -join ', ')
+        if ($chosenApps.Count) {
+            $steps += '• Установка программ: ' + (($chosenApps | ForEach-Object { ($_.Name -split ' \(')[0] }) -join ', ')
+        } else {
+            $steps += '• Программы не выбраны — установка приложений будет пропущена'
+        }
     }
     if ($f.InstallOffice)   { $steps += '• Установка Microsoft Office: ' + ($OfficeApps -join ', ') }
     if ($f.UpdateDrivers)   { $steps += '• Обновление драйверов через Центр обновления' }
