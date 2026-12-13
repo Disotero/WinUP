@@ -2504,10 +2504,31 @@ $btnStart.Add_Click({
     $mode  = $script:SelMode
     $warn = @('ВО ВРЕМЯ РАБОТЫ НЕ ПЕРЕЗАГРУЖАЙТЕ И НЕ ВЫКЛЮЧАЙТЕ КОМПЬЮТЕР.')
     switch ($mode) {
-        'all'      { $warn += 'Обычно это занимает 20–60 минут. Нужен интернет.'; $warn += 'После настройки компьютер останется без антивируса и обновлений Windows.' }
+        'all'      { $warn += 'Обычно это занимает 20–60 минут. Нужен интернет.' }
         'apps'     { $warn += 'Обычно это занимает 10–30 минут. Нужен интернет.' }
         'stress'   { $warn += 'Это займёт около 10–15 минут. Нужен интернет, чтобы скачать тесты.' }
         'optimize' { $warn += 'Обычно это занимает 3–10 минут. Интернет не обязателен.'; if ($OptOptions.SfcDism) { $warn += 'Проверка системных файлов добавит ещё 5–15 минут.' } }
+    }
+    if ($chkDisableDefender.Checked) { $warn += 'Защитник Windows будет отключён.' } else { $warn += 'Защитник Windows останется включённым.' }
+    if ($chkDisableUpdates.Checked) { $warn += 'Автоматические обновления Windows будут отключены.' } else { $warn += 'Автоматические обновления Windows останутся включёнными.' }
+    $riskFlags = @{
+        DisableDefender=[bool]$chkDisableDefender.Checked
+        DisableUpdates=[bool]$chkDisableUpdates.Checked
+        DisableServices=[bool]$chkDisableServices.Checked
+        RemoveBloat=[bool]$chkRemoveBloat.Checked
+        ExtraServices=[bool]$script:optChecks['ExtraServices'].Checked
+        OneDriveRemove=[bool]$script:optChecks['OneDriveRemove'].Checked
+        Hibernate=[bool]$script:optChecks['Hibernate'].Checked
+        ResetBase=[bool]$script:optChecks['ResetBase'].Checked
+    }
+    $riskItems = @(Get-WinUPRiskItems -Flags $riskFlags)
+    if ($riskItems.Count) {
+        $riskText = ($riskItems | ForEach-Object {
+            $reversible = if ($_.Reversible) { 'можно восстановить вручную' } else { 'необратимо / восстановление не гарантировано' }
+            "• $($_.Text) — $reversible"
+        }) -join "`n"
+        $riskPrompt = "Вы выбрали системные изменения с дополнительным риском:`n`n$riskText`n`nПродолжить? Отмена вернёт к настройкам без запуска операций."
+        if ([Windows.Forms.MessageBox]::Show($form,$riskPrompt,'Подтверждение системных изменений','OKCancel','Warning') -ne [Windows.Forms.DialogResult]::OK) { return }
     }
     if ($chk.Checked -and ($mode -eq 'all' -or $mode -eq 'apps' -or $mode -eq 'stress')) {
         $warn += 'Стресс-тест даёт полную нагрузку: компьютер будет греться и шуметь. Ноутбук подключите к зарядке.'
