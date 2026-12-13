@@ -31,8 +31,20 @@ jobs:
         run: |
           if ("$env:GITHUB_REF" -like 'refs/tags/*') {
             $v = "$env:GITHUB_REF".Replace('refs/tags/v','')
-          } else {
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $v = "${{ github.event.inputs.version }}"
+          } else {
+            # Pull Request: версия берётся из единственного system/version.txt в checkout.
+            $versionFiles = @(
+              Get-ChildItem -Path . -Directory | ForEach-Object {
+                $versionFile = Join-Path $_.FullName 'windows-setup/system/version.txt'
+                if (Test-Path -LiteralPath $versionFile) {
+                  [pscustomobject]@{ Version = (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() }
+                }
+              }
+            )
+            if ($versionFiles.Count -ne 1) { throw "Ожидался один version.txt для PR; найдено: $($versionFiles.Count)" }
+            $v = $versionFiles[0].Version
           }
           $versionMatches = @(
             Get-ChildItem -Path . -Directory | ForEach-Object {
