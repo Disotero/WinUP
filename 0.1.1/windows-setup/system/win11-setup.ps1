@@ -75,11 +75,21 @@ trap {
             $historyStart = if ($script:StartTime) { $script:StartTime.ToString('o') } else { (Get-Date).ToString('o') }
             $historyCounts = @{ OK=0; SKIP=0; WARN=0; FAIL=0 }
             if ($script:Results) { foreach ($key in @('OK','SKIP','WARN','FAIL')) { $historyCounts[$key] = @($script:Results | Where-Object Status -eq $key).Count } }
+            $historyFinished = (Get-Date).ToString('o')
+            $historyMode = if ($Mode) { $Mode } else { 'unknown' }
+            $historyStatus = if ($isCancelled) { 'Cancelled' } else { 'Failed' }
+            $historyLog = if ($LogFile) { $LogFile } else { '' }
+            $reportPath = ''
+            try {
+                $reportPath = New-WinUPRunReport -Run @{
+                    Profile=$script:SelectedProfile; Mode=$historyMode; Status=$historyStatus
+                    Summary=$msg; StartedAt=$historyStart; FinishedAt=$historyFinished; LogPath=$historyLog
+                } -Results @($script:Results) -ManualActions @($script:ManualActions)
+            } catch {}
             Add-WinUPHistoryEntry @{
-                StartedAt=$historyStart; FinishedAt=(Get-Date).ToString('o')
-                Status=$(if ($isCancelled) { 'Cancelled' } else { 'Failed' })
-                Profile=$script:SelectedProfile; Mode=$(if ($Mode) { $Mode } else { 'unknown' })
-                Summary=$msg; LogPath=$(if ($LogFile) { $LogFile } else { '' }); Counts=$historyCounts
+                StartedAt=$historyStart; FinishedAt=$historyFinished
+                Status=$historyStatus; Profile=$script:SelectedProfile; Mode=$historyMode
+                Summary=$msg; LogPath=$historyLog; Counts=$historyCounts; ReportPath=$reportPath
             } | Out-Null
             $script:HistoryRecorded = $true
         } catch {}
@@ -2028,7 +2038,7 @@ function Apply-Theme {
     if ($btnTheme)    { $btnTheme.BackColor=$t.Card; $btnTheme.ForeColor=$t.Fg; $btnTheme.FlatAppearance.BorderColor=$t.Border2; $btnTheme.FlatAppearance.MouseOverBackColor=$t.Hover; $btnTheme.FlatAppearance.MouseDownBackColor=$t.Card2 }
     if ($btnTransfer) { $btnTransfer.BackColor=$t.Card; $btnTransfer.ForeColor=$t.Fg; $btnTransfer.FlatAppearance.BorderColor=$t.Border2; $btnTransfer.FlatAppearance.MouseOverBackColor=$t.Hover; $btnTransfer.FlatAppearance.MouseDownBackColor=$t.Card2 }
     if ($btnStart)    { $btnStart.BackColor=$t.Accent; $btnStart.ForeColor=$t.AccentFg; $btnStart.FlatAppearance.BorderColor=$t.Accent; $btnStart.FlatAppearance.MouseOverBackColor=$t.AccentHover; $btnStart.FlatAppearance.MouseDownBackColor=$t.AccentWeak }
-    foreach ($b in @($btnAppsAll,$btnAppsNone,$btnOpenHistoryLog)) {
+    foreach ($b in @($btnAppsAll,$btnAppsNone,$btnOpenHistoryLog,$btnOpenHistoryReport)) {
         if ($b) {
             $b.BackColor=$t.Card; $b.ForeColor=$t.Fg
             $b.FlatAppearance.BorderColor=$t.Border2
@@ -2323,9 +2333,15 @@ $script:historyDetail = New-Object Windows.Forms.Label
 $script:historyDetail.Text='Выберите запуск, чтобы посмотреть подробности.'
 $script:historyDetail.Tag='sub'; $script:historyDetail.AutoSize=$true; $script:historyDetail.MaximumSize=New-Object Drawing.Size($rowW,0)
 $script:historyDetail.Margin=New-Object Windows.Forms.Padding(2,2,0,8); $pHistory.Controls.Add($script:historyDetail)
+$historyActions = New-Object Windows.Forms.FlowLayoutPanel
+$historyActions.FlowDirection='LeftToRight'; $historyActions.WrapContents=$false; $historyActions.AutoSize=$true
+$historyActions.Margin=New-Object Windows.Forms.Padding(0,2,0,8)
 $btnOpenHistoryLog = New-Object Windows.Forms.Button
-$btnOpenHistoryLog.Text='Открыть подробный лог'; $btnOpenHistoryLog.AutoSize=$true; $btnOpenHistoryLog.FlatStyle='Flat'; $btnOpenHistoryLog.Cursor='Hand'
-$pHistory.Controls.Add($btnOpenHistoryLog)
+$btnOpenHistoryLog.Text='Открыть подробный лог'; $btnOpenHistoryLog.AutoSize=$true; $btnOpenHistoryLog.FlatStyle='Flat'; $btnOpenHistoryLog.Cursor='Hand'; $btnOpenHistoryLog.Enabled=$false
+$btnOpenHistoryReport = New-Object Windows.Forms.Button
+$btnOpenHistoryReport.Text='Открыть HTML-отчёт'; $btnOpenHistoryReport.AutoSize=$true; $btnOpenHistoryReport.FlatStyle='Flat'; $btnOpenHistoryReport.Cursor='Hand'; $btnOpenHistoryReport.Enabled=$false
+$historyActions.Controls.Add($btnOpenHistoryLog); $historyActions.Controls.Add($btnOpenHistoryReport)
+$pHistory.Controls.Add($historyActions)
 $script:SelectedHistoryEntry = $null
 $lstHistory.Add_SelectedIndexChanged({
     $script:SelectedHistoryEntry = $lstHistory.SelectedItem
@@ -2333,13 +2349,20 @@ $lstHistory.Add_SelectedIndexChanged({
         $entry=$script:SelectedHistoryEntry
         $counts=$entry.Counts
         $countText = if ($counts) { "OK $($counts.OK) · пропущено $($counts.SKIP) · предупреждения $($counts.WARN) · ошибки $($counts.FAIL)" } else { 'Нет подробной статистики' }
-        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + [Environment]::NewLine + 'Лог: ' + $entry.LogPath
+        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + [Environment]::NewLine + 'Лог: ' + $entry.LogPath + [Environment]::NewLine + 'Отчёт: ' + $entry.ReportPath
+        $btnOpenHistoryLog.Enabled=[bool]($entry.LogPath -and (Test-Path -LiteralPath $entry.LogPath))
+        $btnOpenHistoryReport.Enabled=[bool]($entry.ReportPath -and (Test-Path -LiteralPath $entry.ReportPath))
     }
 })
 $btnOpenHistoryLog.Add_Click({
     $entry=$script:SelectedHistoryEntry
     if ($entry -and $entry.LogPath -and (Test-Path -LiteralPath $entry.LogPath)) { Start-Process -FilePath $entry.LogPath }
     elseif ($entry) { [Windows.Forms.MessageBox]::Show($form,'Файл лога не найден на этом компьютере.','История','OK','Information') | Out-Null }
+})
+$btnOpenHistoryReport.Add_Click({
+    $entry=$script:SelectedHistoryEntry
+    if ($entry -and $entry.ReportPath -and (Test-Path -LiteralPath $entry.ReportPath)) { Start-Process -FilePath $entry.ReportPath }
+    elseif ($entry) { [Windows.Forms.MessageBox]::Show($form,'HTML-отчёт не найден на этом компьютере.','История','OK','Information') | Out-Null }
 })
 $lstHistory.Add_DoubleClick({ $btnOpenHistoryLog.PerformClick() })
 foreach ($entry in (Get-WinUPHistory -Limit 100)) {
@@ -4257,12 +4280,19 @@ $skip = @($Results | Where-Object Status -eq 'SKIP').Count
 $warn = @($Results | Where-Object Status -eq 'WARN')
 $fail = @($Results | Where-Object Status -eq 'FAIL')
 if (-not $script:HistoryRecorded) {
-    $runStatus = if ($fail.Count) { 'CompletedWithErrors' } elseif ($warn.Count) { 'CompletedWithWarnings' } else { 'Completed' }
+    $runFinished = (Get-Date).ToString('o')
+    $runSummary = "Успешно: $ok; пропущено: $skip; предупреждений: $($warn.Count); ошибок: $($fail.Count)"
+    $reportPath = ''
+    try {
+        $reportPath = New-WinUPRunReport -Run @{
+            Profile=$script:SelectedProfile; Mode=$Mode; Status=$runStatus
+            Summary=$runSummary; StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished; LogPath=$LogFile
+        } -Results @($Results) -ManualActions @($script:ManualActions)
+    } catch { Write-Log "Не удалось создать HTML-отчёт: $($_.Exception.Message)" }
     Add-WinUPHistoryEntry @{
-        StartedAt=$script:StartTime.ToString('o'); FinishedAt=(Get-Date).ToString('o')
+        StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
         Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
-        Summary="Успешно: $ok; пропущено: $skip; предупреждений: $($warn.Count); ошибок: $($fail.Count)"
-        LogPath=$LogFile
+        Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
         Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
     } | Out-Null
     $script:HistoryRecorded = $true
