@@ -1777,9 +1777,13 @@ function Paint-ModeCard($s,$e) {
         $t=$script:Theme; $g=$e.Graphics; $g.SmoothingMode='AntiAlias'; $g.TextRenderingHint='ClearTypeGridFit'
         $w=$s.ClientSize.Width; $h=$s.ClientSize.Height
         $sel = ("$($s.Tag)" -eq $script:SelMode)
+        $hover = [bool]$s.IsHovered
+        $pressed = [bool]$s.IsPressed
+        $fill = if ($sel) { $t.AccentWeak } elseif ($pressed) { $t.Card2 } elseif ($hover) { $t.Hover } else { $t.Card }
+        $edge = if ($sel -or $hover -or $pressed) { $t.Accent } else { $t.Border2 }
         $path = Get-RoundRect 0 0 ($w-1) ($h-1) 8
-        $fb = New-Object Drawing.SolidBrush ($(if($sel){$t.AccentWeak}else{$t.Card})); $g.FillPath($fb,$path); $fb.Dispose()
-        $pen = New-Object Drawing.Pen ($(if($sel){$t.Accent}else{$t.Border2})), ([single]$(if($sel){1.8}else{1.0})); $g.DrawPath($pen,$path); $pen.Dispose()
+        $fb = New-Object Drawing.SolidBrush $fill; $g.FillPath($fb,$path); $fb.Dispose()
+        $pen = New-Object Drawing.Pen $edge, ([single]$(if($sel -or $hover -or $pressed){1.6}else{1.0})); $g.DrawPath($pen,$path); $pen.Dispose()
         $path.Dispose()
         $isz=34; $iy=[int](($h-$isz)/2); $ix=14
         $ip = Get-RoundRect $ix $iy $isz $isz 8
@@ -1808,9 +1812,13 @@ function Paint-Toggle($s,$e) {
         $t=$script:Theme; $g=$e.Graphics; $g.SmoothingMode='AntiAlias'; $g.TextRenderingHint='ClearTypeGridFit'
         $w=$s.ClientSize.Width; $h=$s.ClientSize.Height
         $danger = ("$($s.Tag)" -eq 'danger')
+        $hover = [bool]$s.IsHovered
+        $pressed = [bool]$s.IsPressed
+        $fill = if (-not $s.Enabled) { $t.Card } elseif ($pressed) { $t.Card2 } elseif ($hover) { $t.Hover } else { $t.Card }
+        $edge = if ($danger) { $t.Danger } elseif ($hover -or $pressed) { $t.Accent } else { $t.Border2 }
         $path = Get-RoundRect 0 3 ($w-1) ($h-7) 8
-        $fb = New-Object Drawing.SolidBrush $t.Card; $g.FillPath($fb,$path); $fb.Dispose()
-        $pen = New-Object Drawing.Pen ($(if($danger){$t.Danger}else{$t.Border2})), 1; $g.DrawPath($pen,$path); $pen.Dispose()
+        $fb = New-Object Drawing.SolidBrush $fill; $g.FillPath($fb,$path); $fb.Dispose()
+        $pen = New-Object Drawing.Pen $edge, ([single]$(if($hover -or $pressed){1.5}else{1.0})); $g.DrawPath($pen,$path); $pen.Dispose()
         $path.Dispose()
         $padX=15
         $hasDesc = [bool]([string]$s.RowDesc)
@@ -1844,8 +1852,14 @@ function New-ModeCard($def,$x,$y,$w,$h) {
     $c | Add-Member -NotePropertyName CardTitle -NotePropertyValue $def.Title -Force
     $c | Add-Member -NotePropertyName CardDesc  -NotePropertyValue $def.Desc  -Force
     $c | Add-Member -NotePropertyName CardIcon  -NotePropertyValue $def.Icon  -Force
+    $c | Add-Member -NotePropertyName IsHovered -NotePropertyValue $false -Force
+    $c | Add-Member -NotePropertyName IsPressed -NotePropertyValue $false -Force
     Set-DoubleBuffered $c
     $c.Add_Paint({ param($s,$e) Paint-ModeCard $s $e })
+    $c.Add_MouseEnter({ $this.IsHovered=$true; $this.Invalidate() })
+    $c.Add_MouseLeave({ $this.IsHovered=$false; $this.IsPressed=$false; $this.Invalidate() })
+    $c.Add_MouseDown({ if ($_.Button -eq [Windows.Forms.MouseButtons]::Left) { $this.IsPressed=$true; $this.Invalidate() } })
+    $c.Add_MouseUp({ $this.IsPressed=$false; $this.Invalidate() })
     $c.Add_Click({ $script:SelMode="$($this.Tag)"; Update-Checks; Highlight-Tiles $script:Theme; Update-Preview })
     $script:tiles += $c
     return $c
@@ -1859,8 +1873,14 @@ function New-ToggleRow($title,$desc,$checked,$danger,$width) {
     if ($danger) { $c.Tag='danger' }
     $c | Add-Member -NotePropertyName RowTitle -NotePropertyValue $title -Force
     $c | Add-Member -NotePropertyName RowDesc  -NotePropertyValue $desc  -Force
+    $c | Add-Member -NotePropertyName IsHovered -NotePropertyValue $false -Force
+    $c | Add-Member -NotePropertyName IsPressed -NotePropertyValue $false -Force
     Set-DoubleBuffered $c
     $c.Add_Paint({ param($s,$e) Paint-Toggle $s $e })
+    $c.Add_MouseEnter({ $this.IsHovered=$true; $this.Invalidate() })
+    $c.Add_MouseLeave({ $this.IsHovered=$false; $this.IsPressed=$false; $this.Invalidate() })
+    $c.Add_MouseDown({ if ($_.Button -eq [Windows.Forms.MouseButtons]::Left) { $this.IsPressed=$true; $this.Invalidate() } })
+    $c.Add_MouseUp({ $this.IsPressed=$false; $this.Invalidate() })
     $c.Add_CheckedChanged({ $this.Invalidate() })
     $c.Add_EnabledChanged({ $this.Invalidate() })
     $script:toggles += $c
@@ -1915,6 +1935,8 @@ function Style-Nav {
             $b.BackColor=$t.Side; $b.Font=$script:fNav; $b.FlatAppearance.MouseOverBackColor=$t.Hover
         }
         $b.ForeColor=$t.Fg
+        $b.FlatAppearance.MouseDownBackColor=$t.Card2
+        $b.FlatAppearance.MouseOverBackColor=if ("$($b.Tag)" -eq $script:navSel) { $t.Card } else { $t.Hover }
     }
     if ($script:navStrip) {
         if ($active) {
@@ -1945,7 +1967,7 @@ function Apply-Theme {
     if ($prev) { $prev.BackColor=$t.Card; $prev.ForeColor=$t.Fg }
     if ($btnTheme)    { $btnTheme.BackColor=$t.Card; $btnTheme.ForeColor=$t.Fg; $btnTheme.FlatAppearance.BorderColor=$t.Border2; $btnTheme.FlatAppearance.MouseOverBackColor=$t.Hover }
     if ($btnTransfer) { $btnTransfer.BackColor=$t.Card; $btnTransfer.ForeColor=$t.Fg; $btnTransfer.FlatAppearance.BorderColor=$t.Border2; $btnTransfer.FlatAppearance.MouseOverBackColor=$t.Hover }
-    if ($btnStart)    { $btnStart.BackColor=$t.Accent; $btnStart.ForeColor=$t.AccentFg; $btnStart.FlatAppearance.BorderColor=$t.Accent; $btnStart.FlatAppearance.MouseOverBackColor=$t.AccentHover }
+    if ($btnStart)    { $btnStart.BackColor=$t.Accent; $btnStart.ForeColor=$t.AccentFg; $btnStart.FlatAppearance.BorderColor=$t.Accent; $btnStart.FlatAppearance.MouseOverBackColor=$t.AccentHover; $btnStart.FlatAppearance.MouseDownBackColor=$t.AccentWeak }
 }
 
 # -------- Окно --------
