@@ -1,0 +1,66 @@
+#requires -Version 5.1
+BeforeAll {
+    $env:WINUP_DATA_DIR = Join-Path $TestDrive 'winup-data'
+    Import-Module (Join-Path $PSScriptRoot '..\0.1.1\windows-setup\system\WinUP.Management.psm1') -Force
+}
+
+Describe 'WinUP safety profiles' {
+    It 'keeps security and Windows Update enabled in the safe profile' {
+        $profile = Get-WinUPProfile -Name safe
+        $profile.DisableDefender | Should -BeFalse
+        $profile.DisableUpdates | Should -BeFalse
+        $profile.DisableServices | Should -BeFalse
+        $profile.RemoveBloat | Should -BeFalse
+    }
+
+    It 'does not disable Defender in any built-in profile' {
+        foreach ($name in @('safe','balanced','advanced')) {
+            (Get-WinUPProfile -Name $name).DisableDefender | Should -BeFalse
+        }
+    }
+
+    It 'marks irreversible component cleanup as critical risk' {
+        $risks = @(Get-WinUPRiskItems -Flags @{ ResetBase = $true; DisableUpdates = $true })
+        ($risks | Where-Object Key -eq 'ResetBase').Severity | Should -Be 'critical'
+        ($risks | Where-Object Key -eq 'ResetBase').Reversible | Should -BeFalse
+    }
+}
+
+Describe 'WinUP settings persistence' {
+    It 'round-trips profile, selected apps and theme' {
+        Save-WinUPSettings -Profile balanced -SelectedAppIds @('Valve.Steam','Google.Chrome') -Theme light | Should -Exist
+        $saved = Get-WinUPSettings
+        $saved.Profile | Should -Be 'balanced'
+        @($saved.SelectedAppIds).Count | Should -Be 2
+        $saved.Theme | Should -Be 'light'
+    }
+
+    It 'falls back to safe defaults for invalid or missing settings' {
+        Remove-Item -LiteralPath (Get-WinUPDataDirectory) -Recurse -Force
+        $saved = Get-WinUPSettings
+        $saved.Profile | Should -Be 'safe'
+        $saved.Theme | Should -Be 'dark'
+    }
+}
+
+Describe 'WinUP operation history' {
+    It 'appends entries and returns newest first' {
+        Add-WinUPHistoryEntry @{ StartedAt='2026-01-01T10:00:00'; FinishedAt='2026-01-01T10:10:00'; Status='Completed'; Profile='safe'; Mode='apps'; Summary='first'; LogPath='first.log' } | Out-Null
+        Add-WinUPHistoryEntry @{ StartedAt='2026-01-02T10:00:00'; FinishedAt='2026-01-02T10:10:00'; Status='Cancelled'; Profile='safe'; Mode='all'; Summary='second'; LogPath='second.log' } | Out-Null
+        $history = @(Get-WinUPHistory)
+        $history.Count | Should -Be 2
+        $history[0].Summary | Should -Be 'second'
+        $history[1].Summary | Should -Be 'first'
+    }
+}
+
+Describe 'WinUP cancellation state' {
+    It 'can be reset and requested' {
+        Reset-WinUPCancellation
+        Test-WinUPCancellationRequested | Should -BeFalse
+        Request-WinUPCancellation
+        Test-WinUPCancellationRequested | Should -BeTrue
+        Reset-WinUPCancellation
+        Test-WinUPCancellationRequested | Should -BeFalse
+    }
+}
