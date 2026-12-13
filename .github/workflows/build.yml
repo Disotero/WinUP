@@ -32,7 +32,7 @@ jobs:
           } else {
             $v = "${{ github.event.inputs.version }}"
           }
-          $matches = @(
+          $versionMatches = @(
             Get-ChildItem -Path . -Directory | ForEach-Object {
               $candidate = Join-Path $_.FullName 'windows-setup'
               $versionFile = Join-Path $candidate 'system/version.txt'
@@ -44,11 +44,11 @@ jobs:
               }
             }
           )
-          if ($matches.Count -ne 1) {
-            throw "Ожидался ровно один каталог windows-setup с version.txt=$v; найдено: $($matches.Count)"
+          if ($versionMatches.Count -ne 1) {
+            throw "Ожидался ровно один каталог windows-setup с version.txt=$v; найдено: $($versionMatches.Count)"
           }
           "version=$v"                    >> $env:GITHUB_OUTPUT
-          "dir=$($matches[0].Directory)"  >> $env:GITHUB_OUTPUT
+          "dir=$($versionMatches[0].Directory)"  >> $env:GITHUB_OUTPUT
 
       - name: Проверить синтаксис PowerShell
         shell: pwsh
