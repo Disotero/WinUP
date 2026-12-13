@@ -102,6 +102,8 @@ function Get-WinUPRiskItems {
         @{ Key='RemoveBloat'; Text='Удалить встроенные приложения Windows'; Severity='medium'; Reversible=$false }
         @{ Key='ExtraServices'; Text='Отключить дополнительные службы (включая биометрию)'; Severity='high'; Reversible=$true }
         @{ Key='OneDriveRemove'; Text='Удалить OneDrive'; Severity='medium'; Reversible=$false }
+        @{ Key='OldDrivers'; Text='Удалить старые версии драйверов из DriverStore'; Severity='medium'; Reversible=$false }
+        @{ Key='PrivacyHandover'; Text='Очистить недавние файлы, историю адресов и буфер обмена'; Severity='high'; Reversible=$false }
         @{ Key='Hibernate'; Text='Отключить гибернацию'; Severity='medium'; Reversible=$true }
         @{ Key='ResetBase'; Text='Сжать WinSxS с ResetBase — удалить возможность отката обновлений'; Severity='critical'; Reversible=$false }
     )
