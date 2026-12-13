@@ -4274,6 +4274,11 @@ if ($retryable.Count -and -not $Offline) {
 }
 
 # История запуска хранится локально в профиле пользователя (не отправляется в сеть).
+# Пересчитываем после возможных повторных установок, чтобы журнал отражал итоговый результат.
+$ok   = @($Results | Where-Object Status -eq 'OK').Count
+$skip = @($Results | Where-Object Status -eq 'SKIP').Count
+$warn = @($Results | Where-Object Status -eq 'WARN')
+$fail = @($Results | Where-Object Status -eq 'FAIL')
 if (-not $script:HistoryRecorded) {
     $runStatus = if ($fail.Count) { 'CompletedWithErrors' } elseif ($warn.Count) { 'CompletedWithWarnings' } else { 'Completed' }
     Add-WinUPHistoryEntry @{
