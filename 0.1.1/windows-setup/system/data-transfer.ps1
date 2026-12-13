@@ -663,7 +663,7 @@ function Apply-ThemeDT {
     foreach ($b in $script:dtGhost)   { $b.BackColor=$t.Card;  $b.ForeColor=$t.Fg;       $b.FlatAppearance.BorderSize=1; $b.FlatAppearance.BorderColor=$t.Border2; $b.FlatAppearance.MouseOverBackColor=$t.Hover; $b.FlatAppearance.MouseDownBackColor=$t.Border2 }
     if ($state)      { $state.BackColor=$t.Bg; $state.ForeColor=$t.SubFg }
     if ($logBox)     { $logBox.BackColor=$t.Card; $logBox.ForeColor=$t.Fg }
-    if ($btnThemeDT) { $btnThemeDT.BackColor=$t.Card; $btnThemeDT.ForeColor=$t.Fg; $btnThemeDT.FlatAppearance.BorderColor=$t.Border2; $btnThemeDT.FlatAppearance.MouseOverBackColor=$t.Hover }
+    if ($btnThemeDT) { $btnThemeDT.BackColor=$t.Card; $btnThemeDT.ForeColor=$t.Fg; $btnThemeDT.FlatAppearance.BorderColor=$t.Border2; $btnThemeDT.FlatAppearance.MouseOverBackColor=$t.Hover; $btnThemeDT.FlatAppearance.MouseDownBackColor=$t.Border2 }
     if ($tabs) { $tabs.Invalidate() }
 }
 
@@ -680,7 +680,7 @@ try {
 
 $tabs = New-Object Windows.Forms.TabControl
 $tabs.Dock = 'Top'; $tabs.Height = 410
-$tabs.DrawMode = 'OwnerDrawFixed'; $tabs.SizeMode = 'Fixed'; $tabs.ItemSize = New-Object Drawing.Size(178, 34)
+$tabs.DrawMode = 'OwnerDrawFixed'; $tabs.SizeMode = 'Fixed'; $tabs.HotTrack=$true; $tabs.ItemSize = New-Object Drawing.Size(178, 34)
 $tabs.Add_DrawItem({
     param($s,$e)
     try {
