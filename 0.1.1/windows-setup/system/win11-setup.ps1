@@ -138,10 +138,32 @@ $OptDefaults = [ordered]@{
     PrivacyHandover = $false   # очистить историю (недавние, «Выполнить», буфер) — для передачи ПК
     ResetBase       = $false   # 🔴 предельное сжатие WinSxS: НЕОБРАТИМО, нельзя удалять обновления
 }
+
+# Безопасный профиль — стартовый режим по умолчанию. Системная защита, обновления,
+# службы и встроенные приложения остаются нетронутыми, пока пользователь сам не изменит настройки.
+$initialProfile = Get-WinUPProfile -Name $script:SelectedProfile
+$DoDisableDefender = [bool]$initialProfile.DisableDefender
+$DoDisableUpdates  = [bool]$initialProfile.DisableUpdates
+$DoDisableServices = [bool]$initialProfile.DisableServices
+$DoRemoveBloat     = [bool]$initialProfile.RemoveBloat
+$script:SavedSecurityOptions = $script:WinUPSettings.SecurityOptions
+if ($script:SavedSecurityOptions) {
+    foreach ($key in @('DisableDefender','DisableUpdates','DisableServices','RemoveBloat')) {
+        $savedProperty = $script:SavedSecurityOptions.PSObject.Properties[$key]
+        if ($savedProperty) {
+            switch ($key) {
+                'DisableDefender' { $DoDisableDefender = [bool]$savedProperty.Value }
+                'DisableUpdates'  { $DoDisableUpdates = [bool]$savedProperty.Value }
+                'DisableServices' { $DoDisableServices = [bool]$savedProperty.Value }
+                'RemoveBloat'     { $DoRemoveBloat = [bool]$savedProperty.Value }
+            }
+        }
+    }
+}
 # Показывать ли окно консоли (подробный лог) во время работы. $true = видно, $false = скрыть.
 $ShowConsole = $false
 # Тема окна: 'light' (светлая) или 'dark' (тёмная)
-$UiTheme = 'dark'
+$UiTheme = if ($script:WinUPSettings.Theme -in @('dark','light')) { $script:WinUPSettings.Theme } else { 'dark' }
 
 # Галочка «Со стресс-тестом» в стартовом окне по умолчанию ($true = стоит)
 $StressTestDefault = $false
