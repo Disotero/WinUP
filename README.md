@@ -1,5 +1,4 @@
-# <img width="34" height="34" alt="WinUP" src="https://raw.githubusercontent.com/Disotero/WinUP/main/0.1.1/windows-setup/system/icon.png">  WinUP
-
+# <img width="48" height="48" alt="WinUP" src="0.1.1/windows-setup/system/icon.png">  WinUP
 **Автоматическая настройка чистой Windows 11 — в одном окне.**
 
 WinUP — помощник для свежей системы: программы, драйверы, дебloat, твики, диагностика железа и перенос данных — за один проход. Вместо кучи инструкций и вечера с форумами — галочки, окно прогресса и готовый ПК.
