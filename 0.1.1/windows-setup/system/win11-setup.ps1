@@ -2322,6 +2322,66 @@ $cmbProfile.Add_SelectedIndexChanged({
 })
 Add-Spacer $pSettings 20
 
+function Test-WinUPUpdate {
+    try {
+        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/Disotero/WinUP/releases/latest' -TimeoutSec 8 -Headers @{ 'User-Agent' = 'WinUP' }
+        $remote = ($rel.tag_name -replace '^v', '')
+        $vFile = Join-Path $PSScriptRoot 'version.txt'
+        $local = '0.0.0'
+        if (Test-Path $vFile) { $local = (Get-Content $vFile -TotalCount 1).Trim() }
+        $newer = $false
+        try { $newer = ([version]$remote) -gt ([version]$local) } catch { $newer = ($remote -ne $local) }
+        $url = ''
+        foreach ($a in @($rel.assets)) { if ($a.name -like '*.zip') { $url = $a.browser_download_url } }
+        return @{ Available = $newer; Version = $remote; Url = $url; Local = $local }
+    } catch {
+        return @{ Available = $false; Error = $_.Exception.Message }
+    }
+}
+
+$pSettings.Controls.Add((New-SectionLabel 'Обновление' $rowW))
+$btnUpdate = New-Object Windows.Forms.Button
+$btnUpdate.Text = 'Проверить обновления'
+$btnUpdate.Width = 200
+$btnUpdate.Margin = New-Object Windows.Forms.Padding(2, 2, 0, 4)
+$pSettings.Controls.Add($btnUpdate)
+$script:UpdStatus = New-Object Windows.Forms.Label
+$script:UpdStatus.Text = 'Обновления публикуются на GitHub и ставятся целиком'
+$script:UpdStatus.Tag = 'sub'
+$script:UpdStatus.AutoSize = $true
+$script:UpdStatus.MaximumSize = New-Object Drawing.Size($rowW, 0)
+$script:UpdStatus.Margin = New-Object Windows.Forms.Padding(2, 0, 0, 8)
+$pSettings.Controls.Add($script:UpdStatus)
+$btnUpdate.Add_Click({
+    $btnUpdate.Enabled = $false
+    $script:UpdStatus.Text = 'Проверяю обновления…'
+    [Windows.Forms.Application]::DoEvents()
+    $r = Test-WinUPUpdate
+    if ($r.Error) { $script:UpdStatus.Text = 'Не получилось проверить: ' + $r.Error; $btnUpdate.Enabled = $true; return }
+    if (-not $r.Available) { $script:UpdStatus.Text = 'У тебя последняя версия (' + $r.Version + ')'; $btnUpdate.Enabled = $true; return }
+    if (-not $r.Url) { $script:UpdStatus.Text = 'В релизе ' + $r.Version + ' нет архива'; $btnUpdate.Enabled = $true; return }
+    $script:UpdStatus.Text = 'Есть ' + $r.Version + ' — скачиваю…'
+    [Windows.Forms.Application]::DoEvents()
+    try {
+        $zip = Join-Path $env:TEMP 'WinUP-update.zip'
+        Invoke-WebRequest -Uri $r.Url -OutFile $zip -TimeoutSec 600 -Headers @{ 'User-Agent' = 'WinUP' }
+        $extDir = Join-Path $env:TEMP ('WinUP-update-' + [guid]::NewGuid().ToString('N'))
+        Expand-Archive -LiteralPath $zip -DestinationPath $extDir -Force
+        $src = Get-ChildItem $extDir -Recurse -Directory -Filter 'windows-setup' | Select-Object -First 1
+        if (-not $src) { throw 'В архиве не найдена папка windows-setup' }
+        robocopy $src.FullName $AppRoot /E /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "robocopy завершился с кодом $LASTEXITCODE" }
+        Remove-Item $zip, $extDir -Recurse -Force -ErrorAction SilentlyContinue
+        $script:UpdStatus.Text = 'Обновлено до ' + $r.Version + ' — перезапусти WinUP'
+        [Windows.Forms.MessageBox]::Show($form, "WinUP обновлён до $($r.Version). Перезапусти приложение, чтобы изменения применились.", 'Обновление', 'OK', 'Information') | Out-Null
+        $btnUpdate.Enabled = $true
+    } catch {
+        $script:UpdStatus.Text = 'Ошибка обновления: ' + $_.Exception.Message
+        $btnUpdate.Enabled = $true
+    }
+})
+Add-Spacer $pSettings 10
+
 # ---- Раздел «История» ----
 $pHistory = New-Page 'history'
 Add-PageTitle $pHistory 'История операций' 'Последние запуски WinUP сохраняются локально на этом компьютере.'
