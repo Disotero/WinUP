@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
     Central software catalogs used by the setup UI and installation engine.
     Keep package IDs here rather than duplicating them in the WinForms script.

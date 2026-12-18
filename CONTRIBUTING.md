@@ -4,15 +4,15 @@
 
 Нужны Windows 11 и PowerShell 5.1+.
 
-- Точки входа — `.bat` в `0.1.1/windows-setup/` (сами запрашивают права администратора).
-- Основная логика — `0.1.1/windows-setup/system/win11-setup.ps1`; управление профилями, настройками, рисками, историей и отменой — `WinUP.Management.psm1`; каталог программ и ассоциаций — `WinUP.Catalog.psm1`; перенос данных — `data-transfer.ps1`.
-- Версия сборки задаётся в `0.1.1/windows-setup/system/version.txt`.
+- Точки входа — `.bat` в `windows-setup/` (сами запрашивают права администратора).
+- Основная логика — `windows-setup/system/win11-setup.ps1`; управление профилями, настройками, рисками, историей и отменой — `WinUP.Management.psm1`; каталог программ и ассоциаций — `WinUP.Catalog.psm1`; перенос данных — `data-transfer.ps1`.
+- Версия сборки задаётся в `windows-setup/system/version.txt`.
 - Все настройки (список программ, службы, опции оптимизации, стресс-тест) — в начале `win11-setup.ps1`.
-- Файлы сохраняйте в кодировке **UTF-8 с BOM**, иначе кириллица отображается некорректно.
+- Файлы `.ps1`/`.psm1` сохраняйте в кодировке **UTF-8 с BOM**: Windows PowerShell 5.1 читает файлы без BOM как ANSI — кириллица ломается, модули перестают импортироваться. CI проверяет BOM отдельно.
 
 ## Сборка .exe
 
-`system/build-exe.ps1` (PS2EXE) собирает лаунчеры с иконками. На GitHub — workflow `.github/workflows/build.yml` (вручную или по тегу `v*`).
+`system/build-exe.ps1` компилирует `launcher-src/Launcher.cs` через csc.exe из .NET Framework 4 (есть в любой Windows) и собирает два лаунчера с иконками; для CI и автозапуска есть ключ `-NoPause`. На GitHub — workflow `.github/workflows/build.yml` (вручную или по тегу `v*`).
 
 ## Проверки
 

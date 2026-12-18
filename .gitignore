@@ -1,6 +1,9 @@
 # Собранные лаунчеры — их собирает system/build-exe.ps1 или CI (выкладываются в Releases)
 **/windows-setup/*.exe
 
+# Генерируется build-exe.ps1 при сборке (VERSIONINFO для csc.exe)
+**/launcher-src/Version.*.cs
+
 # Офлайн-кэш и логи
 **/system/offline/
 **/system/logs/

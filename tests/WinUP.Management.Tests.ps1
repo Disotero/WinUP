@@ -1,8 +1,8 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 BeforeAll {
     $env:WINUP_DATA_DIR = Join-Path $TestDrive 'winup-data'
-    Import-Module (Join-Path $PSScriptRoot '..\0.1.1\windows-setup\system\WinUP.Management.psm1') -Force
-    Import-Module (Join-Path $PSScriptRoot '..\0.1.1\windows-setup\system\WinUP.Catalog.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\windows-setup\system\WinUP.Management.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..\windows-setup\system\WinUP.Catalog.psm1') -Force
 }
 
 Describe 'WinUP safety profiles' {
