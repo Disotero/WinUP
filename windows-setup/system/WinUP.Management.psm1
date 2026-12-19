@@ -52,6 +52,7 @@ function Get-WinUPSettings {
         SelectedAppIds = $null
         Theme = 'dark'
         SecurityOptions = @{}
+        KeepTechAccount = $false
     }
     $file = Join-Path (Get-WinUPDataDirectory) 'settings.json'
     if (-not (Test-Path -LiteralPath $file)) { return $defaults }
@@ -61,6 +62,15 @@ function Get-WinUPSettings {
         if ($saved.Theme -notin @('dark','light')) { $saved.Theme = 'dark' }
         if ($null -eq $saved.SelectedAppIds) { $saved.SelectedAppIds = $null }
         if ($null -eq $saved.SecurityOptions) { $saved.SecurityOptions = @{} }
+        # Миграция SchemaVersion 1 -> 2: настройки «Оставить техническую учётную запись»
+        # раньше не было. Отсутствие значения = прежнее поведение (учётная запись
+        # удаляется после первого входа нового владельца), а не «оставить».
+        $keepProp = $saved.PSObject.Properties['KeepTechAccount']
+        if ($null -eq $keepProp -or $null -eq $keepProp.Value) {
+            $saved | Add-Member -NotePropertyName KeepTechAccount -NotePropertyValue $false -Force
+        } else {
+            $saved.KeepTechAccount = [bool]$keepProp.Value
+        }
         return $saved
     } catch {
         return $defaults
@@ -72,18 +82,22 @@ function Save-WinUPSettings {
         [ValidateSet('safe','balanced','advanced')][string]$Profile = 'safe',
         [AllowNull()][string[]]$SelectedAppIds = $null,
         [ValidateSet('dark','light')][string]$Theme = 'dark',
-        [hashtable]$SecurityOptions = @{}
+        [hashtable]$SecurityOptions = @{},
+        # Явный opt-in: оставить техническую учётную запись после передачи ПК.
+        # По умолчанию $false — удаление после первого входа нового владельца сохраняется.
+        [bool]$KeepTechAccount = $false
     )
     $dir = Get-WinUPDataDirectory
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $file = Join-Path $dir 'settings.json'
     $temp = "$file.tmp"
     $payload = [pscustomobject]@{
-        SchemaVersion = 1
+        SchemaVersion = 2
         Profile = $Profile
         SelectedAppIds = $SelectedAppIds
         Theme = $Theme
         SecurityOptions = $SecurityOptions
+        KeepTechAccount = $KeepTechAccount
         UpdatedAt = (Get-Date).ToString('o')
     } | ConvertTo-Json -Depth 8
     $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -104,6 +118,7 @@ function Get-WinUPRiskItems {
         @{ Key='OneDriveRemove'; Text='Удалить OneDrive'; Severity='medium'; Reversible=$false }
         @{ Key='OldDrivers'; Text='Удалить старые версии драйверов из DriverStore'; Severity='medium'; Reversible=$false }
         @{ Key='PrivacyHandover'; Text='Очистить недавние файлы, историю адресов и буфер обмена'; Severity='high'; Reversible=$false }
+        @{ Key='KeepTechAccount'; Text='Оставить техническую учётную запись на ПК после передачи другому человеку'; Severity='high'; Reversible=$true }
         @{ Key='Hibernate'; Text='Отключить гибернацию'; Severity='medium'; Reversible=$true }
         @{ Key='ResetBase'; Text='Сжать WinSxS с ResetBase — удалить возможность отката обновлений'; Severity='critical'; Reversible=$false }
     )

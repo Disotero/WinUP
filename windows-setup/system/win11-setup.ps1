@@ -202,8 +202,11 @@ $DisableFirewall  = $false
 # или на сайте https://winstall.app
 # Галочка «Подготовить для передачи другому человеку» по умолчанию
 $ClientModeDefault = $false
-# В режиме передачи удалить вашу (техническую) учётную запись после первого входа нового владельца
-$ClientRemoveTechUser = $true
+# В режиме передачи удалить вашу (техническую) учётную запись после первого входа нового владельца.
+# WinUP НЕ создаёт новых учётных записей: технической становится текущая учётная запись пользователя.
+# Настройка «Оставить техническую учётную запись после завершения» (settings.json: KeepTechAccount,
+# по умолчанию выключена) отменяет ТОЛЬКО шаг удаления — вся остальная подготовка не меняется.
+$ClientRemoveTechUser = -not [bool]$script:WinUPSettings.KeepTechAccount
 
 # --- Регион и время ---
 # Часовой пояс. Москва — 'Russian Standard Time'. Полный список: команда  tzutil /l
@@ -360,6 +363,7 @@ $script:Results      = New-Object System.Collections.Generic.List[object]
 $script:BgTasks      = New-Object System.Collections.Generic.List[object]   # то, что идёт в фоне
 $script:RebootNeeded = $false
 $script:Reinstall    = $false
+$script:TechAccountName = ''   # имя текущей (технической) учётной записи в режиме передачи
 $script:TestInstalled = New-Object System.Collections.Generic.List[object]   # что поставили только ради тестов
 $script:SpinnerShown = $false
 $script:StartTime    = Get-Date
@@ -2220,8 +2224,9 @@ $chkRemove    = New-ToggleRow 'Удалить программы для тест
 $chkOptimize  = New-ToggleRow 'Оптимизация и очистка' 'Освободить место и ускорить систему' $DoOptimize $false $rowW
 $chkReinstall = New-ToggleRow 'Переустановить уже установленные программы' '' $ReinstallDefault $false $rowW
 $chkClient    = New-ToggleRow 'Подготовить для передачи другому человеку' 'После перезагрузки и входа ПК выключится для нового владельца' $ClientModeDefault $false $rowW
+$chkKeepTech  = New-ToggleRow 'Оставить техническую учётную запись после завершения' 'Ваша учётная запись НЕ будет удалена после передачи. Новый владелец получит ПК с вашей учётной записью и доступом к её файлам — удалите её вручную.' ([bool]$script:WinUPSettings.KeepTechAccount) $true $rowW
 $chkConsole   = New-ToggleRow 'Показывать окно консоли' 'Подробный технический лог во время работы' $ShowConsole $false $rowW
-foreach ($c in @($chk,$chkRemove,$chkOptimize,$chkReinstall,$chkClient,$chkConsole)) { $pRun.Controls.Add($c) }
+foreach ($c in @($chk,$chkRemove,$chkOptimize,$chkReinstall,$chkClient,$chkKeepTech,$chkConsole)) { $pRun.Controls.Add($c) }
 # Ссылка «офлайн-папка» — слева под строками, с тем же отступом (его задаёт Padding потока)
 $lnk = New-Object Windows.Forms.LinkLabel
 $lnk.Text='Собрать офлайн-папку (без интернета)...'; $lnk.AutoSize=$true
@@ -2478,7 +2483,7 @@ function Save-WinUPUiSettings {
     }
     $script:SelectedProfile = $profileName
     $script:CurrentSecurityOptions = $security
-    Save-WinUPSettings -Profile $profileName -SelectedAppIds $selectedIds -Theme $script:ThemeName -SecurityOptions $security | Out-Null
+    Save-WinUPSettings -Profile $profileName -SelectedAppIds $selectedIds -Theme $script:ThemeName -SecurityOptions $security -KeepTechAccount ([bool]$chkKeepTech.Checked) | Out-Null
 }
 
 $form.Add_FormClosing({ try { Save-WinUPUiSettings } catch {} })
@@ -2540,6 +2545,8 @@ function Update-Checks {
     else { $chkOptimize.Enabled = $isAll; if (-not $isAll) { $chkOptimize.Checked = $false } }
     $chkReinstall.Enabled = $isAll -or $isApps
     $chkClient.Enabled    = $isAll -or $isApps
+    # «Оставить техническую учётную запись» имеет смысл только вместе с режимом передачи
+    $chkKeepTech.Enabled  = [bool]$chkClient.Checked
 }
 
 # Список того, что будет сделано (для вкладки «Что будет» и окна подтверждения)
@@ -2591,7 +2598,11 @@ function Get-StepList {
         if ($OptOptions.ResetBase) { $steps += '• ⚠ ПРЕДЕЛЬНОЕ сжатие WinSxS (ResetBase) — НЕОБРАТИМО: нельзя удалить обновления' }
     }
     if ($DoPassport) { $steps += '• Паспорт ПК на рабочем столе' }
-    if ($chkClient.Enabled -and $chkClient.Checked) { $steps += '• Подготовка к передаче: после перезагрузки и входа ПК выключится, новый владелец сам создаст учётную запись' }
+    if ($chkClient.Enabled -and $chkClient.Checked) {
+        $steps += '• Подготовка к передаче: после перезагрузки и входа ПК выключится, новый владелец сам создаст учётную запись'
+        if ($chkKeepTech.Checked) { $steps += '• ⚠ Техническая учётная запись останется на ПК после передачи (выбрано явно) — удалите её вручную' }
+        else { $steps += '• Ваша (техническая) учётная запись будет удалена после первого входа нового владельца' }
+    }
     return $steps
 }
 
@@ -2603,7 +2614,8 @@ function Update-Preview {
 foreach ($b in $script:tiles) { } # плитки уже с обработчиками
 $chk.Add_CheckedChanged({ Update-Checks; Update-Preview })
 $chkOptimize.Add_CheckedChanged({ Update-Preview })
-$chkClient.Add_CheckedChanged({ Update-Preview })
+$chkClient.Add_CheckedChanged({ Update-Checks; Update-Preview })
+$chkKeepTech.Add_CheckedChanged({ Update-Preview })
 
 $btnStart.Add_Click({
     $steps = Get-StepList
@@ -2631,6 +2643,7 @@ $btnStart.Add_Click({
         PrivacyHandover=($optimizeActive -and [bool]$script:optChecks['PrivacyHandover'].Checked)
         Hibernate=($optimizeActive -and [bool]$script:optChecks['Hibernate'].Checked)
         ResetBase=($optimizeActive -and [bool]$script:optChecks['ResetBase'].Checked)
+        KeepTechAccount=([bool]$chkClient.Checked -and [bool]$chkKeepTech.Checked)
     }
     $riskItems = @(Get-WinUPRiskItems -Flags $riskFlags)
     if ($riskItems.Count) {
@@ -4312,8 +4325,10 @@ if ($p.ExitCode -ne 0) {
             Report OK 'Первый запуск Windows назначен' 'после перезагрузки войдите — ПК подготовится и выключится сам'
 
             # 2) После первого входа нового владельца — удалить вашу учётную запись
+            #    (если не включён явный opt-in «Оставить техническую учётную запись»)
             $me = [Security.Principal.WindowsIdentity]::GetCurrent()
             $tech = ($me.Name -split '\\')[-1]
+            $script:TechAccountName = $tech
             if ($ClientRemoveTechUser -and $me.User.Value -notmatch '-500$') {
                 $rm = Join-Path $dir 'remove-tech-user.ps1'
                 Set-Content -Path $rm -Encoding UTF8 -Value @"
@@ -4331,6 +4346,9 @@ Remove-Item '$dir' -Recurse -Force -ErrorAction SilentlyContinue
                 Register-ScheduledTask -TaskName 'W11SetupRemoveTechUser' -Action $action -Trigger $trigger `
                     -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
                 Report OK "Ваша учётная запись «$tech» будет удалена после первого входа нового владельца"
+            } elseif (-not $ClientRemoveTechUser) {
+                Report OK "Техническая учётная запись «$tech» останется на ПК (выбрано в настройках)" 'после передачи удалите её вручную: Параметры -> Учётные записи -> Другие пользователи'
+                Add-Manual "Удалите техническую учётную запись «$tech» вручную после передачи ПК: Параметры -> Учётные записи -> Другие пользователи"
             }
             $script:ClientReady = $true
         }
@@ -4462,7 +4480,11 @@ $sum = "Готово!`n`nУспешно: $ok`nНе требовалось: $skip
 if ($script:ManualActions.Count) { $sum += "`n`nЧто сделать руками:`n - " + (($script:ManualActions) -join "`n - ") }
 
 if ($script:ClientReady) {
-    $m = "$sum`n`nПОДГОТОВКА К ПЕРЕДАЧЕ: после перезагрузки войдите в Windows ещё раз — компьютер сам запустит «Первый запуск» и выключится, после этого его можно отдавать.`n`nПерезагрузить сейчас?"
+    $clientNote = 'ПОДГОТОВКА К ПЕРЕДАЧЕ: после перезагрузки войдите в Windows ещё раз — компьютер сам запустит «Первый запуск» и выключится, после этого его можно отдавать.'
+    if (-not $ClientRemoveTechUser) {
+        $clientNote += "`n`nВНИМАНИЕ: техническая учётная запись «$script:TechAccountName» останется на ПК по вашему выбору. Новый владелец сможет войти в неё и увидеть её файлы — удалите её вручную после передачи."
+    }
+    $m = "$sum`n`n$clientNote`n`nПерезагрузить сейчас?"
     if ([Windows.Forms.MessageBox]::Show($m, 'WinUP — готово', 'YesNo', 'Information') -eq 'Yes') { Restart-Computer -Force }
 } elseif ($Mode -eq 'stress') {
     [Windows.Forms.MessageBox]::Show($sum, 'WinUP — готово', 'OK', 'Information') | Out-Null
