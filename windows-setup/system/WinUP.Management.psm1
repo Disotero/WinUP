@@ -235,12 +235,157 @@ function Get-WinUPHistory {
     param([ValidateRange(1,500)][int]$Limit = 100)
     $file = Join-Path (Get-WinUPDataDirectory) 'history.jsonl'
     if (-not (Test-Path -LiteralPath $file)) { return @() }
-    $items = New-Object System.Collections.Generic.List[object]
+    # Журнал append-only: события одного запуска (RunStart/Stage/RunEnd) — отдельные
+    # строки с общим Id. Здесь они сливаются в одну запись: более поздние непустые
+    # значения перезаписывают ранние. Старые записи без Type читаются как раньше.
+    $merged = @{}
+    $order = New-Object System.Collections.Generic.List[string]
+    $n = 0
     foreach ($line in (Get-Content -LiteralPath $file -Encoding UTF8)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        try { $items.Add(($line | ConvertFrom-Json)) } catch {}
+        $obj = $null
+        try { $obj = $line | ConvertFrom-Json } catch { continue }
+        if ($null -eq $obj) { continue }
+        $n++
+        $idProp = $obj.PSObject.Properties['Id']
+        $id = if ($idProp -and $idProp.Value) { [string]$idProp.Value } else { "legacy-$n" }
+        if (-not $merged.ContainsKey($id)) {
+            $merged[$id] = @{}
+            $order.Add($id)
+        }
+        $target = $merged[$id]
+        foreach ($prop in $obj.PSObject.Properties) {
+            $value = $prop.Value
+            if ($null -eq $value) { continue }
+            if ($value -is [string] -and $value -eq '') {
+                # пустые строки не затирают уже заполненные поля (этапы — исключение)
+                if ($prop.Name -in 'CurrentStage','LastCompletedStage') { $target[$prop.Name] = '' }
+                continue
+            }
+            if ($prop.Name -eq 'StartedAt' -and $target.ContainsKey('StartedAt')) { continue }
+            $target[$prop.Name] = $value
+        }
     }
-    return @($items | Sort-Object { try { [datetime]$_.FinishedAt } catch { [datetime]::MinValue } } -Descending | Select-Object -First $Limit)
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($id in $order) {
+        $rec = $merged[$id]
+        # Запуск без финальной строки (сбой, отключение питания, убийство процесса)
+        # остаётся 'Running' в файле и показывается в журнале как прерванный.
+        if ($rec.ContainsKey('Status') -and [string]$rec['Status'] -eq 'Running') { $rec['Status'] = 'Interrupted' }
+        $items.Add([pscustomobject]$rec)
+    }
+    # Сортировка: берём первое реально заполненное время из FinishedAt/UpdatedAt/StartedAt.
+    # Прямой каст [datetime]$_.FinishedAt в try/catch не годится: [datetime]$null
+    # не бросает исключение, а молча даёт MinValue — прерванный запуск (без
+    # FinishedAt, но со свежим UpdatedAt) уходил бы в самый низ списка.
+    $sorted = $items | Sort-Object -Property @{ Descending = $true; Expression = {
+        $key = [datetime]::MinValue
+        foreach ($name in 'FinishedAt', 'UpdatedAt', 'StartedAt') {
+            $p = $_.PSObject.Properties[$name]
+            if ($p -and $null -ne $p.Value -and [string]$p.Value -ne '') {
+                try { $key = [datetime]$p.Value; break } catch { }
+            }
+        }
+        $key
+    } }
+    return @($sorted | Select-Object -First $Limit)
+}
+
+# ---------------------------------------------------------------------------
+#  Журнал запусков: старт ДО этапов, прогресс по этапам, финализация.
+#  Все функции только ДОПИСЫВАЮТ строки в history.jsonl (append-only).
+# ---------------------------------------------------------------------------
+
+function Add-WinUPRunEvent {
+    param([Parameter(Mandatory=$true)][hashtable]$Event)
+    $dir = Get-WinUPDataDirectory
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $file = Join-Path $dir 'history.jsonl'
+    # ConvertTo-Json в Windows PowerShell 5.1 добавляет свой перевод строки в
+    # конец вывода — иначе в журнале появляются пустые строки между событиями.
+    $json = ($Event | ConvertTo-Json -Depth 8 -Compress).TrimEnd()
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::AppendAllText($file, $json + [Environment]::NewLine, $utf8)
+}
+
+function Start-WinUPRunRecord {
+    param(
+        [Parameter(Mandatory=$true)][string]$Mode,
+        [string]$Profile = 'safe',
+        [string]$LogPath = ''
+    )
+    $record = [ordered]@{
+        Type = 'RunStart'
+        Id = [guid]::NewGuid().ToString('N')
+        StartedAt = (Get-Date).ToString('o')
+        Status = 'Running'
+        Profile = $Profile
+        Mode = $Mode
+        LogPath = $LogPath
+        CurrentStage = ''
+        LastCompletedStage = ''
+    }
+    Add-WinUPRunEvent $record
+    return [pscustomobject]$record
+}
+
+function Update-WinUPRunProgress {
+    param(
+        [Parameter(Mandatory=$true)][string]$Id,
+        [Parameter(Mandatory=$true)][string]$CurrentStage,
+        [string]$LastCompletedStage = ''
+    )
+    $event = [ordered]@{
+        Type = 'Stage'
+        Id = $Id
+        UpdatedAt = (Get-Date).ToString('o')
+        CurrentStage = $CurrentStage
+    }
+    if ($LastCompletedStage) { $event.LastCompletedStage = $LastCompletedStage }
+    Add-WinUPRunEvent $event
+}
+
+function Complete-WinUPRunRecord {
+    param(
+        [Parameter(Mandatory=$true)][string]$Id,
+        [Parameter(Mandatory=$true)][string]$Status,
+        [string]$Summary = '',
+        [string]$FinishedAt = '',
+        [string]$LastCompletedStage = '',
+        [hashtable]$Counts = $null,
+        [string]$ReportPath = ''
+    )
+    $event = [ordered]@{
+        Type = 'RunEnd'
+        Id = $Id
+        FinishedAt = if ($FinishedAt) { $FinishedAt } else { (Get-Date).ToString('o') }
+        Status = $Status
+        Summary = $Summary
+    }
+    if ($LastCompletedStage) { $event.LastCompletedStage = $LastCompletedStage }
+    if ($Counts) { $event.Counts = $Counts }
+    if ($ReportPath) { $event.ReportPath = $ReportPath }
+    Add-WinUPRunEvent $event
+    return [pscustomobject]$event
+}
+
+function Get-WinUPRunSafeActions {
+    <#
+        Безопасные действия для записи журнала.
+        «Продолжить» (resume) намеренно НЕдоступно: этапы WinUP (установщики
+        winget/Office/драйверов, sysprep) не доказуемо возобновляемы с середины —
+        возобновление могло бы повторно применить изменения. «Повторить» начинает
+        НОВЫЙ запуск с обычным подтверждением перед стартом; уже установленные
+        программы пропускаются самими установщиками.
+    #>
+    param([Parameter(Mandatory=$true)]$Entry)
+    $actions = New-Object System.Collections.Generic.List[object]
+    $actions.Add([pscustomobject]@{ Action='retry'; Label='Повторить'; Available=$true; Reason='Новый запуск с обычным подтверждением перед стартом.' })
+    $reportProp = $Entry.PSObject.Properties['ReportPath']
+    $hasReport = [bool]($reportProp -and $reportProp.Value)
+    $actions.Add([pscustomobject]@{ Action='report'; Label='Открыть отчёт'; Available=$hasReport; Reason=$(if ($hasReport) { 'HTML-отчёт сохранён локально.' } else { 'Отчёт для этого запуска не создан.' }) })
+    $actions.Add([pscustomobject]@{ Action='resume'; Label='Продолжить'; Available=$false; Reason='Этапы WinUP не доказуемо возобновляемы с середины; безопаснее новый запуск.' })
+    return $actions.ToArray()
 }
 
 function Reset-WinUPCancellation { $script:WinUPCancelRequested = $false }
@@ -285,4 +430,4 @@ function Select-WinUPFreshRestorePoint {
     return $fresh.ToArray()
 }
 
-Export-ModuleMember -Function Get-WinUPDataDirectory,Get-WinUPProfile,Get-WinUPSettings,Save-WinUPSettings,Get-WinUPRiskItems,Add-WinUPHistoryEntry,New-WinUPRunReport,Get-WinUPHistory,Reset-WinUPCancellation,Request-WinUPCancellation,Test-WinUPCancellationRequested,ConvertTo-WinUPDateTime,Select-WinUPFreshRestorePoint
+Export-ModuleMember -Function Get-WinUPDataDirectory,Get-WinUPProfile,Get-WinUPSettings,Save-WinUPSettings,Get-WinUPRiskItems,Add-WinUPHistoryEntry,New-WinUPRunReport,Get-WinUPHistory,Start-WinUPRunRecord,Update-WinUPRunProgress,Complete-WinUPRunRecord,Get-WinUPRunSafeActions,Reset-WinUPCancellation,Request-WinUPCancellation,Test-WinUPCancellationRequested,ConvertTo-WinUPDateTime,Select-WinUPFreshRestorePoint

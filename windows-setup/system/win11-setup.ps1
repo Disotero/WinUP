@@ -63,6 +63,8 @@ $DefaultApps = @(Get-WinUPDefaultAppCatalog)
 $script:WinUPSettings = Get-WinUPSettings
 $script:SelectedProfile = if ($script:WinUPSettings.Profile) { [string]$script:WinUPSettings.Profile } else { 'safe' }
 $script:HistoryRecorded = $false
+$script:RunId = $null              # Id записи журнала текущего запуска (Start-WinUPRunRecord)
+$script:LastStageTitle = ''        # последний начатый этап; при старте следующего считается завершённым
 Reset-WinUPCancellation
 
 # Любая непредвиденная ошибка: показать её и не закрывать окно, чтобы было видно, что случилось
@@ -88,11 +90,16 @@ trap {
                     Summary=$msg; StartedAt=$historyStart; FinishedAt=$historyFinished; LogPath=$historyLog
                 } -Results @($script:Results) -ManualActions @($script:ManualActions)
             } catch {}
-            Add-WinUPHistoryEntry @{
-                StartedAt=$historyStart; FinishedAt=$historyFinished
-                Status=$historyStatus; Profile=$script:SelectedProfile; Mode=$historyMode
-                Summary=$msg; LogPath=$historyLog; Counts=$historyCounts; ReportPath=$reportPath
-            } | Out-Null
+            if ($script:RunId) {
+                Complete-WinUPRunRecord -Id $script:RunId -Status $historyStatus -Summary $msg -FinishedAt $historyFinished `
+                    -LastCompletedStage $script:LastStageTitle -Counts $historyCounts -ReportPath $reportPath | Out-Null
+            } else {
+                Add-WinUPHistoryEntry @{
+                    StartedAt=$historyStart; FinishedAt=$historyFinished
+                    Status=$historyStatus; Profile=$script:SelectedProfile; Mode=$historyMode
+                    Summary=$msg; LogPath=$historyLog; Counts=$historyCounts; ReportPath=$reportPath
+                } | Out-Null
+            }
             $script:HistoryRecorded = $true
         } catch {}
     }
@@ -406,6 +413,14 @@ $script:StepNo = 0
 function Write-Step([string]$Title) {
     if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
     Clear-Spinner
+    # Журнал: предыдущий этап считается завершённым, текущий — начатым.
+    # Сбой журнала не должен ломать сам запуск — всё в try/catch.
+    if ($script:RunId) {
+        try {
+            Update-WinUPRunProgress -Id $script:RunId -CurrentStage $Title -LastCompletedStage $script:LastStageTitle
+            $script:LastStageTitle = $Title
+        } catch {}
+    }
     $n = ''
     if ($Title -ne 'ИТОГ') { $script:StepNo++; $n = $script:StepNo; $Title = "$n. $Title" }
     Write-Host ''
@@ -2403,7 +2418,7 @@ Add-Spacer $pSettings 10
 
 # ---- Раздел «История» ----
 $pHistory = New-Page 'history'
-Add-PageTitle $pHistory 'История операций' 'Последние запуски WinUP сохраняются локально на этом компьютере.'
+Add-PageTitle $pHistory 'История операций' 'Последние запуски WinUP сохраняются локально на этом компьютере. Прерванные запуски помечаются «Прервано»: их можно повторить как новый запуск или открыть отчёт. Продолжение с середины не предлагается — этапы не доказуемо возобновляемы.'
 $lstHistory = New-Object Windows.Forms.ListBox
 $lstHistory.Width=$rowW; $lstHistory.Height=230; $lstHistory.DisplayMember='Display'
 $lstHistory.Margin=New-Object Windows.Forms.Padding(2,6,0,8)
@@ -2419,7 +2434,9 @@ $btnOpenHistoryLog = New-Object Windows.Forms.Button
 $btnOpenHistoryLog.Text='Открыть подробный лог'; $btnOpenHistoryLog.AutoSize=$true; $btnOpenHistoryLog.FlatStyle='Flat'; $btnOpenHistoryLog.Cursor='Hand'; $btnOpenHistoryLog.Enabled=$false
 $btnOpenHistoryReport = New-Object Windows.Forms.Button
 $btnOpenHistoryReport.Text='Открыть HTML-отчёт'; $btnOpenHistoryReport.AutoSize=$true; $btnOpenHistoryReport.FlatStyle='Flat'; $btnOpenHistoryReport.Cursor='Hand'; $btnOpenHistoryReport.Enabled=$false
-$historyActions.Controls.Add($btnOpenHistoryLog); $historyActions.Controls.Add($btnOpenHistoryReport)
+$btnRetryHistory = New-Object Windows.Forms.Button
+$btnRetryHistory.Text='Повторить запуск'; $btnRetryHistory.AutoSize=$true; $btnRetryHistory.FlatStyle='Flat'; $btnRetryHistory.Cursor='Hand'; $btnRetryHistory.Enabled=$false
+$historyActions.Controls.Add($btnOpenHistoryLog); $historyActions.Controls.Add($btnOpenHistoryReport); $historyActions.Controls.Add($btnRetryHistory)
 $pHistory.Controls.Add($historyActions)
 $script:SelectedHistoryEntry = $null
 $lstHistory.Add_SelectedIndexChanged({
@@ -2428,9 +2445,17 @@ $lstHistory.Add_SelectedIndexChanged({
         $entry=$script:SelectedHistoryEntry
         $counts=$entry.Counts
         $countText = if ($counts) { "OK $($counts.OK) · пропущено $($counts.SKIP) · предупреждения $($counts.WARN) · ошибки $($counts.FAIL)" } else { 'Нет подробной статистики' }
-        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + [Environment]::NewLine + 'Лог: ' + $entry.LogPath + [Environment]::NewLine + 'Отчёт: ' + $entry.ReportPath
+        $stageText = ''
+        if ($entry.LastCompletedStage) { $stageText += 'Последний завершённый этап: ' + $entry.LastCompletedStage }
+        if ($entry.CurrentStage) { $stageText += $(if ($stageText) { [Environment]::NewLine } else { '' }) + 'Текущий/последний этап: ' + $entry.CurrentStage }
+        $actionsText = ''
+        if ($entry.Status -eq 'Interrupted') {
+            $actionsText = 'Запуск прерван. Доступно: повторить (новый запуск с подтверждением), открыть отчёт/лог. Продолжить с середины нельзя — этапы не возобновляются безопасно.'
+        }
+        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + $(if ($stageText) { [Environment]::NewLine + $stageText } else { '' }) + $(if ($actionsText) { [Environment]::NewLine + $actionsText } else { '' }) + [Environment]::NewLine + 'Лог: ' + $entry.LogPath + [Environment]::NewLine + 'Отчёт: ' + $entry.ReportPath
         $btnOpenHistoryLog.Enabled=[bool]($entry.LogPath -and (Test-Path -LiteralPath $entry.LogPath))
         $btnOpenHistoryReport.Enabled=[bool]($entry.ReportPath -and (Test-Path -LiteralPath $entry.ReportPath))
+        $btnRetryHistory.Enabled=$true
     }
 })
 $btnOpenHistoryLog.Add_Click({
@@ -2444,14 +2469,26 @@ $btnOpenHistoryReport.Add_Click({
     elseif ($entry) { [Windows.Forms.MessageBox]::Show($form,'HTML-отчёт не найден на этом компьютере.','История','OK','Information') | Out-Null }
 })
 $lstHistory.Add_DoubleClick({ $btnOpenHistoryLog.PerformClick() })
+# «Повторить» — НОВЫЙ запуск в режиме выбранной записи через обычное подтверждение
+# «Перед запуском» (со всеми проверками рисков). Это не «продолжение» прерванного.
+$btnRetryHistory.Add_Click({
+    $entry=$script:SelectedHistoryEntry
+    if (-not $entry) { return }
+    if ($entry.Mode -in 'all','apps','optimize','stress') {
+        $script:SelMode = [string]$entry.Mode
+        Update-Checks; Highlight-Tiles $script:Theme; Update-Preview
+    }
+    $btnStart.PerformClick()
+})
 foreach ($entry in (Get-WinUPHistory -Limit 100)) {
-    $displayDate = try { ([datetime]$entry.FinishedAt).ToString('dd.MM.yyyy HH:mm') } catch { 'дата неизвестна' }
+    $displayDate = try { ([datetime]$entry.FinishedAt).ToString('dd.MM.yyyy HH:mm') } catch { try { ([datetime]$entry.StartedAt).ToString('dd.MM.yyyy HH:mm') } catch { 'дата неизвестна' } }
     $statusText = switch ($entry.Status) {
         'Completed' { 'Завершено' }
         'CompletedWithWarnings' { 'Завершено с предупреждениями' }
         'CompletedWithErrors' { 'Завершено с ошибками' }
         'Cancelled' { 'Отменено' }
         'Failed' { 'Ошибка' }
+        'Interrupted' { 'Прервано' }
         default { [string]$entry.Status }
     }
     $modeText = switch ($entry.Mode) { 'all' {'Всё'} 'apps' {'Программы'} 'optimize' {'Оптимизация'} 'stress' {'Стресс-тест'} default {[string]$entry.Mode} }
@@ -2461,6 +2498,9 @@ foreach ($entry in (Get-WinUPHistory -Limit 100)) {
     $entry | Add-Member -NotePropertyName DisplayProfile -NotePropertyValue $profileText -Force
     $entry | Add-Member -NotePropertyName Display -NotePropertyValue ("$displayDate  ·  $statusText  ·  $modeText  ·  $($entry.Summary)") -Force
     [void]$lstHistory.Items.Add($entry)
+}
+if (-not $lstHistory.Items.Count) {
+    $script:historyDetail.Text='Пока нет запусков. История появится после первого запуска WinUP.'
 }
 
 # ---- Раздел «Что будет» ----
@@ -2691,6 +2731,13 @@ $RemoveTestTools  = $chkRemove.Enabled -and $chkRemove.Checked
 $ClientMode       = $chkClient.Enabled -and $chkClient.Checked
 $ShowConsole      = $chkConsole.Checked
 $form.Dispose()
+
+# Журнал: запуск фиксируется ДО начала этапов. Если процесс оборвётся (сбой,
+# отключение питания), запись без финальной строки останется в history.jsonl
+# и будет показана в «Истории» как прерванная — с последним завершённым этапом.
+try {
+    $script:RunId = (Start-WinUPRunRecord -Mode $Mode -Profile $script:SelectedProfile -LogPath $LogFile).Id
+} catch { $script:RunId = $null }
 
 # Консоль уже скрыта; показываем обратно только если пользователь попросил подробный лог (5 = SW_SHOW)
 if ($ShowConsole) { try { [void][ConHelper]::ShowWindow([ConHelper]::GetConsoleWindow(), 5) } catch {} }
@@ -4459,12 +4506,18 @@ if (-not $script:HistoryRecorded) {
             Summary=$runSummary; StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished; LogPath=$LogFile
         } -Results @($Results) -ManualActions @($script:ManualActions)
     } catch { Write-Log "Не удалось создать HTML-отчёт: $($_.Exception.Message)" }
-    Add-WinUPHistoryEntry @{
-        StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
-        Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
-        Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
-        Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
-    } | Out-Null
+    if ($script:RunId) {
+        Complete-WinUPRunRecord -Id $script:RunId -Status $runStatus -Summary $runSummary -FinishedAt $runFinished `
+            -LastCompletedStage $script:LastStageTitle -ReportPath $reportPath `
+            -Counts @{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count } | Out-Null
+    } else {
+        Add-WinUPHistoryEntry @{
+            StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
+            Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
+            Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
+            Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
+        } | Out-Null
+    }
     $script:HistoryRecorded = $true
 }
 
