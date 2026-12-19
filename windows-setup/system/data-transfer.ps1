@@ -8,6 +8,8 @@
                           можно докопировать только новое в прошлую копию.
                           на флешку или другой диск. Структура:
                           <папка>\Перенос данных\<Имя пользователя>\<дата_время>\<Категория>\...
+                          Опционально копия шифруется паролем (AES-256, архив .wupbak):
+                          без пароля восстановление невозможно, пароль не сохраняется.
       2. Восстановить   — вернуть сохранённое на этот (например, переустановленный) компьютер.
       3. Игры Steam     — найти библиотеки Steam на других дисках и подключить их к Steam,
                           чтобы после переустановки ничего не перекачивать.
@@ -57,6 +59,14 @@ if ($OrigUser -and $OrigUser -ne $env:USERNAME) {
     if ([Windows.Forms.MessageBox]::Show($m, 'Перенос данных — внимание', 'YesNo', 'Warning') -ne [Windows.Forms.DialogResult]::Yes) { exit }
 }
 [Windows.Forms.Application]::EnableVisualStyles()
+
+# Шифрование резервных копий (AES-256-CBC + HMACSHA256, PBKDF2). Пароль нигде не сохраняется.
+$script:CryptoModulePath = Join-Path $PSScriptRoot 'WinUP.BackupCrypto.psm1'
+if (-not (Test-Path -LiteralPath $script:CryptoModulePath)) {
+    [Windows.Forms.MessageBox]::Show("Не найден модуль шифрования: $script:CryptoModulePath", 'Перенос данных', 'OK', 'Error') | Out-Null
+    exit
+}
+Import-Module $script:CryptoModulePath -Force -ErrorAction Stop
 
 # ---------------------------------------------------------------------------
 #  Операции. Этот код выполняется в фоновом потоке (чтобы окно не зависало),
@@ -267,6 +277,60 @@ $OpsCode = {
 
     function Format-Size($b) { if ($b -ge 1GB) { '{0:N1} ГБ' -f ($b / 1GB) } else { '{0:N0} МБ' -f ($b / 1MB) } }
 
+    # ---------------- Защита копии паролем ----------------
+    # Шифрует только что созданную папку копии в один архив .wupbak, проверяет его
+    # целостность тем же паролем и лишь затем удаляет открытую папку. При любой
+    # ошибке открытая папка остаётся — данные не теряются. Пароль не сохраняется.
+    function Protect-BackupCopy([string]$Root, [string]$Password) {
+        if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { Say 'FAIL' 'Нечего шифровать: папка копии не найдена'; return }
+        $archive = "$Root.wupbak"
+        Set-State 'Шифрую копию (AES-256)...'
+        try {
+            Protect-WinUPBackupArchive -SourceDirectory $Root -DestinationFile $archive -Password $Password | Out-Null
+            Set-State 'Проверяю зашифрованный архив...'
+            if (-not (Test-WinUPBackupArchive -ArchiveFile $archive -Password $Password)) { throw 'проверка целостности не пройдена' }
+        } catch {
+            Say 'FAIL' "Копия сохранена БЕЗ шифрования: $($_.Exception.Message). Открытая папка оставлена — зашифруйте её повторно."
+            if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue }
+            return
+        }
+        # Открытая папка больше не нужна: данные теперь в зашифрованном архиве.
+        # Через Remove-TreeNoJunction — чтобы не пройти сквозь junction, если он вдруг появился.
+        Remove-TreeNoJunction $Root
+        try { [IO.Directory]::Delete($Root, $false) } catch {}
+        Say 'OK' "Копия зашифрована: $(Split-Path $archive -Leaf). БЕЗ ПАРОЛЯ ВОССТАНОВИТЬ ЕЁ НЕВОЗМОЖНО — пароль не сохранён."
+        Set-State 'Копия зашифрована'
+    }
+
+    # Разблокировка архива для восстановления: сначала проверка пароля и целостности
+    # (HMAC, без распаковки), затем расшифровка во временную папку. Неверный пароль
+    # не трогает данные. Временная папка удаляется после восстановления/при выходе.
+    function Unlock-BackupArchive([string]$Archive, [string]$Password) {
+        Set-State 'Проверяю пароль и целостность архива...'
+        try {
+            Test-WinUPBackupArchive -ArchiveFile $Archive -Password $Password | Out-Null
+        } catch {
+            $Shared.UnlockError = $_.Exception.Message
+            Say 'FAIL' $_.Exception.Message
+            return
+        }
+        $temp = Join-Path $env:TEMP ('WinUP-restore-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        Set-State 'Расшифровываю копию во временную папку...'
+        try {
+            Expand-WinUPBackupArchive -ArchiveFile $Archive -DestinationDirectory $temp -Password $Password | Out-Null
+        } catch {
+            $Shared.UnlockError = $_.Exception.Message
+            Say 'FAIL' "Не удалось расшифровать архив: $($_.Exception.Message)"
+            if (Test-Path -LiteralPath $temp) {
+                Remove-TreeNoJunction $temp
+                try { [IO.Directory]::Delete($temp, $false) } catch {}
+            }
+            return
+        }
+        $Shared.RestoreTempRoot = $temp
+        Say 'OK' 'Пароль верный, архив цел. Копия расшифрована во временную папку — она будет удалена после восстановления.'
+    }
+
     # ---------------- Сохранение ----------------
     # $Update — докопировать в последнюю копию этого пользователя (только новое и изменённое)
     function Invoke-Backup([string]$Target, [string[]]$Keys, [bool]$Update) {
@@ -287,6 +351,7 @@ $OpsCode = {
             New-Item -ItemType Directory -Path $root -Force | Out-Null
         }
         Say 'INFO' "Сохраняю в: $root"
+        $Shared.LastBackupRoot = $root   # для последующего шифрования (Protect-BackupCopy)
         $manifest = [ordered]@{ User = $env:USERNAME; Computer = $env:COMPUTERNAME; Date = (Get-Date -Format 's'); Categories = @() }
         $prevCats = @()
         if ($old) {
@@ -593,7 +658,7 @@ $OpsCode = {
 # ---------------------------------------------------------------------------
 #  Фоновое выполнение с выводом в окно
 # ---------------------------------------------------------------------------
-$Shared = [hashtable]::Synchronized(@{ Log = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList)); State = ''; Busy = $false; InstallApps = $false })
+$Shared = [hashtable]::Synchronized(@{ Log = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList)); State = ''; Busy = $false; InstallApps = $false; CryptoModule = $script:CryptoModulePath })
 
 # $Command использует аргументы как $A и $B
 function Start-Op([string]$Command, [object[]]$ArgumentList = @()) {
@@ -602,7 +667,7 @@ function Start-Op([string]$Command, [object[]]$ArgumentList = @()) {
     $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
     $rs.SessionStateProxy.SetVariable('Shared', $Shared)
     $ps = [powershell]::Create(); $ps.Runspace = $rs
-    [void]$ps.AddScript("param(`$A, `$B)`n. { $OpsCode }`n`$ErrorActionPreference = 'Stop'`n$Command")
+    [void]$ps.AddScript("param(`$A, `$B)`nImport-Module '$($Shared.CryptoModule)' -Force -ErrorAction Stop`n. { $OpsCode }`n`$ErrorActionPreference = 'Stop'`n$Command")
     foreach ($a in $ArgumentList) { [void]$ps.AddArgument($a) }
     $script:Op = @{ PS = $ps; Handle = $ps.BeginInvoke() }
 }
@@ -755,7 +820,21 @@ $chkUpdate = New-Object Windows.Forms.CheckBox
 $chkUpdate.Text = 'Докопировать в прошлую копию (только новое и изменённое — быстрее)'
 $chkUpdate.Location = '10,290'; $chkUpdate.AutoSize = $true; $chkUpdate.Checked = $true
 $tSave.Controls.Add($chkUpdate)
-$bSave = New-Button $tSave 'Сохранить' 10 320 200; Style-Btn $bSave $true
+$chkEncrypt = New-Object Windows.Forms.CheckBox
+$chkEncrypt.Text = 'Защитить копию паролем (шифрование AES-256)'
+$chkEncrypt.Location = '10,316'; $chkEncrypt.AutoSize = $true
+$tSave.Controls.Add($chkEncrypt)
+New-Label $tSave 'Пароль:' 10 346 60 | Out-Null
+$txtBackupPwd = New-Object Windows.Forms.TextBox
+$txtBackupPwd.Location = '70,342'; $txtBackupPwd.Size = '300,26'; $txtBackupPwd.UseSystemPasswordChar = $true; $txtBackupPwd.Enabled = $false
+$tSave.Controls.Add($txtBackupPwd)
+$lblPwdWarn = New-Label $tSave 'БЕЗ ПАРОЛЯ ВОССТАНОВИТЬ КОПИЮ БУДЕТ НЕВОЗМОЖНО. Пароль нигде не сохраняется и не восстанавливается. С шифрованием копия создаётся заново целиком (докопирование недоступно).' 380 340 340
+$chkEncrypt.Add_CheckedChanged({
+    $txtBackupPwd.Enabled = $chkEncrypt.Checked
+    if ($chkEncrypt.Checked) { $chkUpdate.Checked = $false; $chkUpdate.Enabled = $false }
+    else { $chkUpdate.Enabled = $true }
+})
+$bSave = New-Button $tSave 'Сохранить' 10 380 200; Style-Btn $bSave $true
 $bSave.Add_Click({
     $keys = @(for ($i = 0; $i -lt $saveList.Items.Count; $i++) { if ($saveList.GetItemChecked($i)) { $Cats[$i].Key } })
     if (-not $keys) { return }
@@ -763,13 +842,25 @@ $bSave.Add_Click({
     if ($saveTarget.Text.StartsWith($env:SystemDrive, 'OrdinalIgnoreCase')) {
         if ([Windows.Forms.MessageBox]::Show($form, "Вы сохраняете на системный диск $env:SystemDrive. При переустановке Windows он обычно форматируется. Всё равно продолжить?", 'Перенос данных', 'YesNo', 'Warning') -ne 'Yes') { return }
     }
-    $Shared.Update = $chkUpdate.Checked
-    Start-Op 'Invoke-Backup $A $B $Shared.Update' @($saveTarget.Text, $keys)
+    if ($chkEncrypt.Checked) {
+        if ([string]::IsNullOrWhiteSpace($txtBackupPwd.Text)) {
+            [Windows.Forms.MessageBox]::Show($form, 'Введите пароль для шифрования копии — пустой пароль не принимается.', 'Перенос данных', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $m = "Копия будет зашифрована вашим паролем (AES-256 + проверка целостности).`n`nБЕЗ ПАРОЛЯ ВОССТАНОВИТЬ КОПИЮ БУДЕТ НЕВОЗМОЖНО. Пароль нигде не сохраняется: запомните его или храните отдельно от копии.`n`nКопия создаётся заново целиком; после проверки архива открытая папка копии удаляется.`n`nПродолжить?"
+        if ([Windows.Forms.MessageBox]::Show($form, $m, 'Шифрование копии', 'YesNo', 'Warning') -ne 'Yes') { return }
+    }
+    $Shared.Update = $chkUpdate.Checked -and -not $chkEncrypt.Checked
+    $Shared.Password = $txtBackupPwd.Text   # только в памяти на время операции; не сохраняется
+    $Shared.LastBackupRoot = $null
+    if ($chkEncrypt.Checked) { Start-Op 'Invoke-Backup $A $B $false; Protect-BackupCopy $Shared.LastBackupRoot $Shared.Password' @($saveTarget.Text, $keys) }
+    else { Start-Op 'Invoke-Backup $A $B $Shared.Update' @($saveTarget.Text, $keys) }
+    $txtBackupPwd.Text = ''   # поле пароля очищается сразу после запуска операции
 })
 
 # --- 2. Восстановить ---
 $tRest = New-Tab 'Восстановить'
-New-Label $tRest 'Выберите папку сохранения: «Перенос данных\<Имя>\<дата>» (или папку с именем — возьмётся последняя дата).' 10 10 | Out-Null
+New-Label $tRest 'Выберите папку сохранения: «Перенос данных\<Имя>\<дата>» (или папку с именем — возьмётся последняя дата). Зашифрованные копии (.wupbak) распознаются автоматически — потребуется пароль.' 10 10 | Out-Null
 $restPath = New-Object Windows.Forms.TextBox; $restPath.Location = '10,56'; $restPath.Size = '510,26'; $restPath.Anchor='Top,Left,Right'
 $tRest.Controls.Add($restPath)
 $bPick = New-Button $tRest 'Выбрать...' 530 53 120; $bPick.Anchor='Top,Right'; Style-Btn $bPick $false
@@ -779,11 +870,58 @@ $tRest.Controls.Add($restList)
 $chkApps = New-Object Windows.Forms.CheckBox; $chkApps.Text = 'Также установить программы из сохранённого списка (нужен интернет, долго)'
 $chkApps.Location = '10,252'; $chkApps.AutoSize = $true; $tRest.Controls.Add($chkApps)
 $script:RestRoot = $null; $script:RestKeys = @()
+$script:RestTempDir = $null          # временная расшифрованная папка (удаляется после восстановления)
+$script:PendingTempCleanup = $false
+
+# Диалог ввода пароля (поле скрыто; пароль не сохраняется и не логируется)
+function Show-BackupPasswordDialog([string]$Title, [string]$Warning) {
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = $Title; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterParent'
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.ClientSize = New-Object Drawing.Size(470, 200); $dlg.Font = $font
+    $lbl = New-Object Windows.Forms.Label; $lbl.Text = $Warning; $lbl.Location = '12,12'; $lbl.AutoSize = $true; $lbl.MaximumSize = '446,0'
+    $dlg.Controls.Add($lbl)
+    $tb = New-Object Windows.Forms.TextBox; $tb.Location = '12,118'; $tb.Size = '446,26'; $tb.UseSystemPasswordChar = $true
+    $dlg.Controls.Add($tb)
+    $ok = New-Object Windows.Forms.Button; $ok.Text = 'ОК'; $ok.DialogResult = 'OK'; $ok.Location = '282,156'; $ok.Size = '85,30'
+    $cancel = New-Object Windows.Forms.Button; $cancel.Text = 'Отмена'; $cancel.DialogResult = 'Cancel'; $cancel.Location = '373,156'; $cancel.Size = '85,30'
+    $dlg.Controls.Add($ok); $dlg.Controls.Add($cancel)
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+    $t = $script:tfTheme
+    $dlg.BackColor = $t.Bg; $lbl.ForeColor = $t.Fg; $tb.BackColor = $t.Card; $tb.ForeColor = $t.Fg; $tb.BorderStyle = 'FixedSingle'
+    foreach ($b in @($ok, $cancel)) {
+        $b.FlatStyle = 'Flat'; $b.Cursor = 'Hand'; $b.BackColor = $t.Card; $b.ForeColor = $t.Fg
+        $b.FlatAppearance.BorderColor = $t.Border2; $b.FlatAppearance.MouseOverBackColor = $t.Hover
+    }
+    $pw = $null
+    if ($dlg.ShowDialog($form) -eq 'OK') { $pw = $tb.Text }
+    $dlg.Dispose()
+    return $pw
+}
+
+# Зашифрованная копия: пароль проверяется в фоне (HMAC, без распаковки),
+# затем архив расшифровывается во временную папку и загружается как обычная копия.
+function Request-EncryptedRestore([string]$Archive) {
+    $pw = Show-BackupPasswordDialog 'Зашифрованная копия' "Копия зашифрована. Введите пароль.`nБез пароля восстановление невозможно — пароль не сохраняется и не восстанавливается.`nСначала проверяются пароль и целостность архива; пока проверка не пройдена, данные не изменяются."
+    if ($null -eq $pw) { return }
+    if ([string]::IsNullOrWhiteSpace($pw)) {
+        [Windows.Forms.MessageBox]::Show($form, 'Пароль пустой.', 'Перенос данных', 'OK', 'Warning') | Out-Null
+        return
+    }
+    Write-LogLine 'INFO' "Зашифрованная копия: $(Split-Path $Archive -Leaf). Проверяю пароль и целостность..."
+    $Shared.UnlockError = $null
+    Start-Op 'Unlock-BackupArchive $A $B' @($Archive, $pw)
+}
+
 function Load-Backup([string]$Path) {
     $restList.Items.Clear(); $script:RestRoot = $null; $script:RestKeys = @()
     if (-not (Test-Path -LiteralPath (Join-Path $Path 'manifest.json'))) {
         $latest = Get-ChildItem -LiteralPath $Path -Recurse -Filter 'manifest.json' -Depth 3 -ErrorAction SilentlyContinue | Sort-Object { $_.Directory.Name } -Descending | Select-Object -First 1
-        if (-not $latest) { [Windows.Forms.MessageBox]::Show($form, 'В этой папке нет сохранённых данных.', 'Перенос данных') | Out-Null; return }
+        if (-not $latest) {
+            # Обычных копий нет — ищем зашифрованный архив .wupbak
+            $enc = Get-ChildItem -LiteralPath $Path -Recurse -Filter '*.wupbak' -Depth 3 -ErrorAction SilentlyContinue | Sort-Object { $_.Directory.Name } -Descending | Select-Object -First 1
+            if ($enc) { Request-EncryptedRestore $enc.FullName; return }
+            [Windows.Forms.MessageBox]::Show($form, 'В этой папке нет сохранённых данных.', 'Перенос данных') | Out-Null; return
+        }
         $Path = $latest.DirectoryName
     }
     $restPath.Text = $Path
@@ -804,6 +942,7 @@ $bRestore.Add_Click({
     if (-not $keys) { return }
     if ([Windows.Forms.MessageBox]::Show($form, 'Браузеры и Telegram будут закрыты. Файлы, которые на этом компьютере новее сохранённых, не заменяются. Продолжить?', 'Перенос данных', 'YesNo', 'Question') -ne 'Yes') { return }
     $Shared.InstallApps = $chkApps.Checked
+    $script:PendingTempCleanup = [bool]$script:RestTempDir   # после восстановления удалить расшифрованную временную папку
     Start-Op 'Invoke-Restore $A $B' @($script:RestRoot, $keys)
 })
 
@@ -889,6 +1028,28 @@ $timer.Add_Tick({
             $Shared.Busy = $false
             $bar.Style = 'Continuous'; $bar.Value = 0; $state.Text = $Shared.State
             foreach ($b in $bSave, $bRestore, $bSteam, $bMove) { $b.Enabled = $true }
+            # Зашифрованная копия: после расшифровки загружаем категории из временной папки
+            if ($Shared.RestoreTempRoot) {
+                $script:RestTempDir = $Shared.RestoreTempRoot
+                $Shared.RestoreTempRoot = $null
+                Load-Backup $script:RestTempDir
+            }
+            if ($Shared.UnlockError) {
+                [Windows.Forms.MessageBox]::Show($form, $Shared.UnlockError, 'Перенос данных — зашифрованная копия', 'OK', 'Warning') | Out-Null
+                $Shared.UnlockError = $null
+            }
+            # После восстановления удаляем расшифрованную временную папку
+            if ($script:PendingTempCleanup -and $script:RestTempDir) {
+                try {
+                    Remove-TreeNoJunction $script:RestTempDir
+                    [IO.Directory]::Delete($script:RestTempDir, $false)
+                    Write-LogLine 'INFO' 'Временная расшифрованная папка удалена.'
+                } catch { Write-LogLine 'WARN' "Не удалось удалить временную папку: $($_.Exception.Message). Удалите её вручную: $script:RestTempDir" }
+                $script:RestTempDir = $null; $script:RestRoot = $null; $script:RestKeys = @()
+                $restList.Items.Clear()
+            }
+            $script:PendingTempCleanup = $false
+            $Shared.Password = $null   # пароль живёт только на время операции
             try { (New-Object Media.SoundPlayer "$env:SystemRoot\Media\tada.wav").Play() } catch {}
         }
     }
@@ -896,6 +1057,11 @@ $timer.Add_Tick({
 $timer.Start()
 $form.Add_FormClosing({
     if ($Shared.Busy -and [Windows.Forms.MessageBox]::Show($form, 'Операция ещё идёт. Закрыть всё равно?', 'Перенос данных', 'YesNo', 'Warning') -ne 'Yes') { $_.Cancel = $true }
+    # При выходе убираем расшифрованную временную папку, если она осталась
+    if (-not $_.Cancel -and $script:RestTempDir) {
+        try { Remove-TreeNoJunction $script:RestTempDir; [IO.Directory]::Delete($script:RestTempDir, $false) } catch {}
+        $script:RestTempDir = $null
+    }
 })
 # Ширина вкладок подстраивается под окно: на минимальном размере не появляется
 # обрезанная последняя вкладка и не требуется прокручивать заголовки.

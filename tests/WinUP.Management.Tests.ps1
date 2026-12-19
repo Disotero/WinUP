@@ -44,6 +44,51 @@ Describe 'WinUP settings persistence' {
     }
 }
 
+Describe 'KeepTechAccount setting (handover account lifecycle)' {
+    BeforeEach {
+        $dir = Get-WinUPDataDirectory
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    }
+
+    It 'defaults to false when no settings file exists (delete after handover)' {
+        $saved = Get-WinUPSettings
+        $saved.KeepTechAccount | Should -BeFalse
+    }
+
+    It 'migrates SchemaVersion 1 settings without KeepTechAccount to false' {
+        $dir = Get-WinUPDataDirectory
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $legacy = '{"SchemaVersion":1,"Profile":"balanced","SelectedAppIds":null,"Theme":"dark","SecurityOptions":{},"UpdatedAt":"2026-01-01T00:00:00"}'
+        [IO.File]::WriteAllText((Join-Path $dir 'settings.json'), $legacy, (New-Object Text.UTF8Encoding($false)))
+        $saved = Get-WinUPSettings
+        $saved.KeepTechAccount | Should -BeFalse
+        $saved.Profile | Should -Be 'balanced'
+    }
+
+    It 'round-trips an explicit opt-in and writes SchemaVersion 2' {
+        Save-WinUPSettings -Profile safe -KeepTechAccount $true | Out-Null
+        $saved = Get-WinUPSettings
+        $saved.KeepTechAccount | Should -BeTrue
+        $raw = Get-Content -LiteralPath (Join-Path (Get-WinUPDataDirectory) 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $raw.SchemaVersion | Should -Be 2
+        $raw.KeepTechAccount | Should -BeTrue
+    }
+
+    It 'keeps false when saving without the opt-in' {
+        Save-WinUPSettings -Profile safe | Out-Null
+        (Get-WinUPSettings).KeepTechAccount | Should -BeFalse
+    }
+
+    It 'flags keeping the technical account as a high, reversible risk' {
+        $risks = @(Get-WinUPRiskItems -Flags @{ KeepTechAccount = $true })
+        $item = $risks | Where-Object Key -eq 'KeepTechAccount'
+        $item | Should -Not -BeNullOrEmpty
+        $item.Severity | Should -Be 'high'
+        $item.Reversible | Should -BeTrue
+        @(Get-WinUPRiskItems -Flags @{ KeepTechAccount = $false }).Count | Should -Be 0
+    }
+}
+
 Describe 'WinUP operation history' {
     It 'appends entries and returns newest first' {
         Add-WinUPHistoryEntry @{ StartedAt='2026-01-01T10:00:00'; FinishedAt='2026-01-01T10:10:00'; Status='Completed'; Profile='safe'; Mode='apps'; Summary='first'; LogPath='first.log' } | Out-Null

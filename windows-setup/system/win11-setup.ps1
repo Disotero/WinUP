@@ -42,7 +42,9 @@
 #>
 param(
     # Собрать офлайн-папку (так запускает кнопка «Собрать офлайн-папку» в стартовом окне)
-    [switch]$PrepareOffline
+    [switch]$PrepareOffline,
+    # Имя пользователя, запустившего программу до повышения прав (передаётся self-elevation)
+    [string]$OrigUser
 )
 
 # Сервисы управления WinUP: профили безопасности, настройки, история и отмена.
@@ -61,6 +63,8 @@ $DefaultApps = @(Get-WinUPDefaultAppCatalog)
 $script:WinUPSettings = Get-WinUPSettings
 $script:SelectedProfile = if ($script:WinUPSettings.Profile) { [string]$script:WinUPSettings.Profile } else { 'safe' }
 $script:HistoryRecorded = $false
+$script:RunId = $null              # Id записи журнала текущего запуска (Start-WinUPRunRecord)
+$script:LastStageTitle = ''        # последний начатый этап; при старте следующего считается завершённым
 Reset-WinUPCancellation
 
 # Любая непредвиденная ошибка: показать её и не закрывать окно, чтобы было видно, что случилось
@@ -86,11 +90,16 @@ trap {
                     Summary=$msg; StartedAt=$historyStart; FinishedAt=$historyFinished; LogPath=$historyLog
                 } -Results @($script:Results) -ManualActions @($script:ManualActions)
             } catch {}
-            Add-WinUPHistoryEntry @{
-                StartedAt=$historyStart; FinishedAt=$historyFinished
-                Status=$historyStatus; Profile=$script:SelectedProfile; Mode=$historyMode
-                Summary=$msg; LogPath=$historyLog; Counts=$historyCounts; ReportPath=$reportPath
-            } | Out-Null
+            if ($script:RunId) {
+                Complete-WinUPRunRecord -Id $script:RunId -Status $historyStatus -Summary $msg -FinishedAt $historyFinished `
+                    -LastCompletedStage $script:LastStageTitle -Counts $historyCounts -ReportPath $reportPath | Out-Null
+            } else {
+                Add-WinUPHistoryEntry @{
+                    StartedAt=$historyStart; FinishedAt=$historyFinished
+                    Status=$historyStatus; Profile=$script:SelectedProfile; Mode=$historyMode
+                    Summary=$msg; LogPath=$historyLog; Counts=$historyCounts; ReportPath=$reportPath
+                } | Out-Null
+            }
             $script:HistoryRecorded = $true
         } catch {}
     }
@@ -200,8 +209,11 @@ $DisableFirewall  = $false
 # или на сайте https://winstall.app
 # Галочка «Подготовить для передачи другому человеку» по умолчанию
 $ClientModeDefault = $false
-# В режиме передачи удалить вашу (техническую) учётную запись после первого входа нового владельца
-$ClientRemoveTechUser = $true
+# В режиме передачи удалить вашу (техническую) учётную запись после первого входа нового владельца.
+# WinUP НЕ создаёт новых учётных записей: технической становится текущая учётная запись пользователя.
+# Настройка «Оставить техническую учётную запись после завершения» (settings.json: KeepTechAccount,
+# по умолчанию выключена) отменяет ТОЛЬКО шаг удаления — вся остальная подготовка не меняется.
+$ClientRemoveTechUser = -not [bool]$script:WinUPSettings.KeepTechAccount
 
 # --- Регион и время ---
 # Часовой пояс. Москва — 'Russian Standard Time'. Полный список: команда  tzutil /l
@@ -358,6 +370,7 @@ $script:Results      = New-Object System.Collections.Generic.List[object]
 $script:BgTasks      = New-Object System.Collections.Generic.List[object]   # то, что идёт в фоне
 $script:RebootNeeded = $false
 $script:Reinstall    = $false
+$script:TechAccountName = ''   # имя текущей (технической) учётной записи в режиме передачи
 $script:TestInstalled = New-Object System.Collections.Generic.List[object]   # что поставили только ради тестов
 $script:SpinnerShown = $false
 $script:StartTime    = Get-Date
@@ -400,6 +413,14 @@ $script:StepNo = 0
 function Write-Step([string]$Title) {
     if (Test-WinUPCancellationRequested) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
     Clear-Spinner
+    # Журнал: предыдущий этап считается завершённым, текущий — начатым.
+    # Сбой журнала не должен ломать сам запуск — всё в try/catch.
+    if ($script:RunId) {
+        try {
+            Update-WinUPRunProgress -Id $script:RunId -CurrentStage $Title -LastCompletedStage $script:LastStageTitle
+            $script:LastStageTitle = $Title
+        } catch {}
+    }
     $n = ''
     if ($Title -ne 'ИТОГ') { $script:StepNo++; $n = $script:StepNo; $Title = "$n. $Title" }
     Write-Host ''
@@ -1579,8 +1600,10 @@ function Disable-ServiceSafe([string]$Name, [string]$Desc) {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).
     IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    # Перезапускаем себя от имени администратора
-    $elevArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+    # Перезапускаем себя от имени администратора. -OrigUser нужен, чтобы поймать
+    # случай «UAC подтвердил ДРУГОЙ аккаунт администратора»: тогда HKCU-твики уйдут
+    # в профиль этого чужого админа — ниже покажем предупреждение.
+    $elevArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-OrigUser', "`"$env:USERNAME`"")
     if ($PrepareOffline) { $elevArgs += '-PrepareOffline' }
     try {
         Start-Process powershell.exe -Verb RunAs -ArgumentList $elevArgs
@@ -1756,6 +1779,16 @@ if ($PrepareOffline) {
 # ---------------------------------------------------------------------------
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+
+# Если программу запустил один пользователь, а права дал ДРУГОЙ админ (своими данными UAC),
+# то HKCU-твики (тёмная тема, раскладки, GameBar, StorageSense…) применятся в профиль этого
+# админа, а не того, кто запускал. Как в «Переносе данных»: предупреждаем и даём отменить.
+if ($OrigUser -and $OrigUser -ne $env:USERNAME) {
+    $m = "Программу запустил пользователь «$OrigUser», а права администратора выданы под «$env:USERNAME».`n`n" +
+         "Настройки профиля (тёмная тема, раскладки, автозагрузка и другие) применятся к «$env:USERNAME», а не к «$OrigUser».`n`n" +
+         'Продолжить всё равно?'
+    if ([Windows.Forms.MessageBox]::Show($m, 'Настройка Windows — внимание', 'YesNo', 'Warning') -ne [Windows.Forms.DialogResult]::Yes) { exit }
+}
 
 # Скрытие/показ окна консоли (для настройки «показывать консоль»)
 if (-not ('ConHelper' -as [type])) {
@@ -2206,8 +2239,9 @@ $chkRemove    = New-ToggleRow 'Удалить программы для тест
 $chkOptimize  = New-ToggleRow 'Оптимизация и очистка' 'Освободить место и ускорить систему' $DoOptimize $false $rowW
 $chkReinstall = New-ToggleRow 'Переустановить уже установленные программы' '' $ReinstallDefault $false $rowW
 $chkClient    = New-ToggleRow 'Подготовить для передачи другому человеку' 'После перезагрузки и входа ПК выключится для нового владельца' $ClientModeDefault $false $rowW
+$chkKeepTech  = New-ToggleRow 'Оставить техническую учётную запись после завершения' 'Ваша учётная запись НЕ будет удалена после передачи. Новый владелец получит ПК с вашей учётной записью и доступом к её файлам — удалите её вручную.' ([bool]$script:WinUPSettings.KeepTechAccount) $true $rowW
 $chkConsole   = New-ToggleRow 'Показывать окно консоли' 'Подробный технический лог во время работы' $ShowConsole $false $rowW
-foreach ($c in @($chk,$chkRemove,$chkOptimize,$chkReinstall,$chkClient,$chkConsole)) { $pRun.Controls.Add($c) }
+foreach ($c in @($chk,$chkRemove,$chkOptimize,$chkReinstall,$chkClient,$chkKeepTech,$chkConsole)) { $pRun.Controls.Add($c) }
 # Ссылка «офлайн-папка» — слева под строками, с тем же отступом (его задаёт Padding потока)
 $lnk = New-Object Windows.Forms.LinkLabel
 $lnk.Text='Собрать офлайн-папку (без интернета)...'; $lnk.AutoSize=$true
@@ -2295,7 +2329,7 @@ $profileDescription.Margin=New-Object Windows.Forms.Padding(2,0,0,8); $pSettings
 $pSettings.Controls.Add((New-SectionLabel 'Системные изменения' $rowW))
 $initialSecurity = Get-WinUPProfile -Name $script:SelectedProfile
 $securitySaved = $script:SavedSecurityOptions
-$chkDisableDefender = New-ToggleRow 'Отключить Защитник Windows' 'Снижает защиту системы. По умолчанию выключено.' ([bool]$initialSecurity.DisableDefender) $true $rowW
+$chkDisableDefender = New-ToggleRow 'Отключить Защитник Windows' 'Отключает также SmartScreen и запросы UAC. Снижает защиту системы. По умолчанию выключено.' ([bool]$initialSecurity.DisableDefender) $true $rowW
 $chkDisableUpdates = New-ToggleRow 'Отключить автоматические обновления Windows' 'Вы не будете автоматически получать исправления безопасности.' ([bool]$initialSecurity.DisableUpdates) $true $rowW
 $chkDisableServices = New-ToggleRow 'Отключить выбранные службы Windows' 'Некоторые функции Windows, Xbox, геолокация и отчёты могут перестать работать.' ([bool]$initialSecurity.DisableServices) $true $rowW
 $chkRemoveBloat = New-ToggleRow 'Удалить встроенные приложения Windows' 'Удаление может затронуть приложения, которыми вы пользуетесь.' ([bool]$initialSecurity.RemoveBloat) $true $rowW
@@ -2384,7 +2418,7 @@ Add-Spacer $pSettings 10
 
 # ---- Раздел «История» ----
 $pHistory = New-Page 'history'
-Add-PageTitle $pHistory 'История операций' 'Последние запуски WinUP сохраняются локально на этом компьютере.'
+Add-PageTitle $pHistory 'История операций' 'Последние запуски WinUP сохраняются локально на этом компьютере. Прерванные запуски помечаются «Прервано»: их можно повторить как новый запуск или открыть отчёт. Продолжение с середины не предлагается — этапы не доказуемо возобновляемы.'
 $lstHistory = New-Object Windows.Forms.ListBox
 $lstHistory.Width=$rowW; $lstHistory.Height=230; $lstHistory.DisplayMember='Display'
 $lstHistory.Margin=New-Object Windows.Forms.Padding(2,6,0,8)
@@ -2400,7 +2434,9 @@ $btnOpenHistoryLog = New-Object Windows.Forms.Button
 $btnOpenHistoryLog.Text='Открыть подробный лог'; $btnOpenHistoryLog.AutoSize=$true; $btnOpenHistoryLog.FlatStyle='Flat'; $btnOpenHistoryLog.Cursor='Hand'; $btnOpenHistoryLog.Enabled=$false
 $btnOpenHistoryReport = New-Object Windows.Forms.Button
 $btnOpenHistoryReport.Text='Открыть HTML-отчёт'; $btnOpenHistoryReport.AutoSize=$true; $btnOpenHistoryReport.FlatStyle='Flat'; $btnOpenHistoryReport.Cursor='Hand'; $btnOpenHistoryReport.Enabled=$false
-$historyActions.Controls.Add($btnOpenHistoryLog); $historyActions.Controls.Add($btnOpenHistoryReport)
+$btnRetryHistory = New-Object Windows.Forms.Button
+$btnRetryHistory.Text='Повторить запуск'; $btnRetryHistory.AutoSize=$true; $btnRetryHistory.FlatStyle='Flat'; $btnRetryHistory.Cursor='Hand'; $btnRetryHistory.Enabled=$false
+$historyActions.Controls.Add($btnOpenHistoryLog); $historyActions.Controls.Add($btnOpenHistoryReport); $historyActions.Controls.Add($btnRetryHistory)
 $pHistory.Controls.Add($historyActions)
 $script:SelectedHistoryEntry = $null
 $lstHistory.Add_SelectedIndexChanged({
@@ -2409,9 +2445,17 @@ $lstHistory.Add_SelectedIndexChanged({
         $entry=$script:SelectedHistoryEntry
         $counts=$entry.Counts
         $countText = if ($counts) { "OK $($counts.OK) · пропущено $($counts.SKIP) · предупреждения $($counts.WARN) · ошибки $($counts.FAIL)" } else { 'Нет подробной статистики' }
-        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + [Environment]::NewLine + 'Лог: ' + $entry.LogPath + [Environment]::NewLine + 'Отчёт: ' + $entry.ReportPath
+        $stageText = ''
+        if ($entry.LastCompletedStage) { $stageText += 'Последний завершённый этап: ' + $entry.LastCompletedStage }
+        if ($entry.CurrentStage) { $stageText += $(if ($stageText) { [Environment]::NewLine } else { '' }) + 'Текущий/последний этап: ' + $entry.CurrentStage }
+        $actionsText = ''
+        if ($entry.Status -eq 'Interrupted') {
+            $actionsText = 'Запуск прерван. Доступно: повторить (новый запуск с подтверждением), открыть отчёт/лог. Продолжить с середины нельзя — этапы не возобновляются безопасно.'
+        }
+        $script:historyDetail.Text='Статус: ' + $entry.DisplayStatus + [Environment]::NewLine + 'Профиль: ' + $entry.DisplayProfile + ' · режим: ' + $entry.DisplayMode + [Environment]::NewLine + $entry.Summary + [Environment]::NewLine + $countText + $(if ($stageText) { [Environment]::NewLine + $stageText } else { '' }) + $(if ($actionsText) { [Environment]::NewLine + $actionsText } else { '' }) + [Environment]::NewLine + 'Лог: ' + $entry.LogPath + [Environment]::NewLine + 'Отчёт: ' + $entry.ReportPath
         $btnOpenHistoryLog.Enabled=[bool]($entry.LogPath -and (Test-Path -LiteralPath $entry.LogPath))
         $btnOpenHistoryReport.Enabled=[bool]($entry.ReportPath -and (Test-Path -LiteralPath $entry.ReportPath))
+        $btnRetryHistory.Enabled=$true
     }
 })
 $btnOpenHistoryLog.Add_Click({
@@ -2425,14 +2469,26 @@ $btnOpenHistoryReport.Add_Click({
     elseif ($entry) { [Windows.Forms.MessageBox]::Show($form,'HTML-отчёт не найден на этом компьютере.','История','OK','Information') | Out-Null }
 })
 $lstHistory.Add_DoubleClick({ $btnOpenHistoryLog.PerformClick() })
+# «Повторить» — НОВЫЙ запуск в режиме выбранной записи через обычное подтверждение
+# «Перед запуском» (со всеми проверками рисков). Это не «продолжение» прерванного.
+$btnRetryHistory.Add_Click({
+    $entry=$script:SelectedHistoryEntry
+    if (-not $entry) { return }
+    if ($entry.Mode -in 'all','apps','optimize','stress') {
+        $script:SelMode = [string]$entry.Mode
+        Update-Checks; Highlight-Tiles $script:Theme; Update-Preview
+    }
+    $btnStart.PerformClick()
+})
 foreach ($entry in (Get-WinUPHistory -Limit 100)) {
-    $displayDate = try { ([datetime]$entry.FinishedAt).ToString('dd.MM.yyyy HH:mm') } catch { 'дата неизвестна' }
+    $displayDate = try { ([datetime]$entry.FinishedAt).ToString('dd.MM.yyyy HH:mm') } catch { try { ([datetime]$entry.StartedAt).ToString('dd.MM.yyyy HH:mm') } catch { 'дата неизвестна' } }
     $statusText = switch ($entry.Status) {
         'Completed' { 'Завершено' }
         'CompletedWithWarnings' { 'Завершено с предупреждениями' }
         'CompletedWithErrors' { 'Завершено с ошибками' }
         'Cancelled' { 'Отменено' }
         'Failed' { 'Ошибка' }
+        'Interrupted' { 'Прервано' }
         default { [string]$entry.Status }
     }
     $modeText = switch ($entry.Mode) { 'all' {'Всё'} 'apps' {'Программы'} 'optimize' {'Оптимизация'} 'stress' {'Стресс-тест'} default {[string]$entry.Mode} }
@@ -2442,6 +2498,9 @@ foreach ($entry in (Get-WinUPHistory -Limit 100)) {
     $entry | Add-Member -NotePropertyName DisplayProfile -NotePropertyValue $profileText -Force
     $entry | Add-Member -NotePropertyName Display -NotePropertyValue ("$displayDate  ·  $statusText  ·  $modeText  ·  $($entry.Summary)") -Force
     [void]$lstHistory.Items.Add($entry)
+}
+if (-not $lstHistory.Items.Count) {
+    $script:historyDetail.Text='Пока нет запусков. История появится после первого запуска WinUP.'
 }
 
 # ---- Раздел «Что будет» ----
@@ -2464,7 +2523,7 @@ function Save-WinUPUiSettings {
     }
     $script:SelectedProfile = $profileName
     $script:CurrentSecurityOptions = $security
-    Save-WinUPSettings -Profile $profileName -SelectedAppIds $selectedIds -Theme $script:ThemeName -SecurityOptions $security | Out-Null
+    Save-WinUPSettings -Profile $profileName -SelectedAppIds $selectedIds -Theme $script:ThemeName -SecurityOptions $security -KeepTechAccount ([bool]$chkKeepTech.Checked) | Out-Null
 }
 
 $form.Add_FormClosing({ try { Save-WinUPUiSettings } catch {} })
@@ -2495,8 +2554,11 @@ function Get-ModeFlags([string]$Mode, [bool]$Stress) {
         $f.StressTest = $true
     }
     elseif ($Mode -eq 'optimize') {
-        foreach ($k in @($f.Keys)) { if ($k -notin 'Optimize', 'DisableServices', 'RemoveBloat', 'StartupCleanup', 'Cleanup') { $f[$k] = $false } }
+        foreach ($k in @($f.Keys)) { if ($k -notin 'Optimize', 'DisableServices', 'RemoveBloat', 'StartupCleanup', 'Cleanup', 'RestorePoint') { $f[$k] = $false } }
         $f.Optimize = $true; $f.StartupCleanup = $true; $f.Cleanup = $true
+        # Оптимизация меняет систему (службы, Appx, DISM/ResetBase, удаление драйверов) —
+        # точка восстановления нужна здесь не меньше, чем в полном режиме.
+        $f.RestorePoint = $true
     }
     if (-not $f.Optimize) { $f.StartupCleanup = $false; $f.Cleanup = $false }
     return $f
@@ -2523,6 +2585,8 @@ function Update-Checks {
     else { $chkOptimize.Enabled = $isAll; if (-not $isAll) { $chkOptimize.Checked = $false } }
     $chkReinstall.Enabled = $isAll -or $isApps
     $chkClient.Enabled    = $isAll -or $isApps
+    # «Оставить техническую учётную запись» имеет смысл только вместе с режимом передачи
+    $chkKeepTech.Enabled  = [bool]$chkClient.Checked
 }
 
 # Список того, что будет сделано (для вкладки «Что будет» и окна подтверждения)
@@ -2574,7 +2638,11 @@ function Get-StepList {
         if ($OptOptions.ResetBase) { $steps += '• ⚠ ПРЕДЕЛЬНОЕ сжатие WinSxS (ResetBase) — НЕОБРАТИМО: нельзя удалить обновления' }
     }
     if ($DoPassport) { $steps += '• Паспорт ПК на рабочем столе' }
-    if ($chkClient.Enabled -and $chkClient.Checked) { $steps += '• Подготовка к передаче: после перезагрузки и входа ПК выключится, новый владелец сам создаст учётную запись' }
+    if ($chkClient.Enabled -and $chkClient.Checked) {
+        $steps += '• Подготовка к передаче: после перезагрузки и входа ПК выключится, новый владелец сам создаст учётную запись'
+        if ($chkKeepTech.Checked) { $steps += '• ⚠ Техническая учётная запись останется на ПК после передачи (выбрано явно) — удалите её вручную' }
+        else { $steps += '• Ваша (техническая) учётная запись будет удалена после первого входа нового владельца' }
+    }
     return $steps
 }
 
@@ -2586,7 +2654,8 @@ function Update-Preview {
 foreach ($b in $script:tiles) { } # плитки уже с обработчиками
 $chk.Add_CheckedChanged({ Update-Checks; Update-Preview })
 $chkOptimize.Add_CheckedChanged({ Update-Preview })
-$chkClient.Add_CheckedChanged({ Update-Preview })
+$chkClient.Add_CheckedChanged({ Update-Checks; Update-Preview })
+$chkKeepTech.Add_CheckedChanged({ Update-Preview })
 
 $btnStart.Add_Click({
     $steps = Get-StepList
@@ -2596,7 +2665,7 @@ $btnStart.Add_Click({
         'all'      { $warn += 'Обычно это занимает 20–60 минут. Нужен интернет.' }
         'apps'     { $warn += 'Обычно это занимает 10–30 минут. Нужен интернет.' }
         'stress'   { $warn += 'Это займёт около 10–15 минут. Нужен интернет, чтобы скачать тесты.' }
-        'optimize' { $warn += 'Обычно это занимает 3–10 минут. Интернет не обязателен.'; if ($OptOptions.SfcDism) { $warn += 'Проверка системных файлов добавит ещё 5–15 минут.' } }
+        'optimize' { $warn += 'Обычно это занимает 3–10 минут. Интернет не обязателен. Сначала создаётся точка восстановления.'; if ($OptOptions.SfcDism) { $warn += 'Проверка системных файлов добавит ещё 5–15 минут.' } }
     }
     if ($mode -eq 'all') {
         if ($chkDisableDefender.Checked) { $warn += 'Защитник Windows будет отключён.' } else { $warn += 'Защитник Windows останется включённым.' }
@@ -2614,6 +2683,7 @@ $btnStart.Add_Click({
         PrivacyHandover=($optimizeActive -and [bool]$script:optChecks['PrivacyHandover'].Checked)
         Hibernate=($optimizeActive -and [bool]$script:optChecks['Hibernate'].Checked)
         ResetBase=($optimizeActive -and [bool]$script:optChecks['ResetBase'].Checked)
+        KeepTechAccount=([bool]$chkClient.Checked -and [bool]$chkKeepTech.Checked)
     }
     $riskItems = @(Get-WinUPRiskItems -Flags $riskFlags)
     if ($riskItems.Count) {
@@ -2661,6 +2731,13 @@ $RemoveTestTools  = $chkRemove.Enabled -and $chkRemove.Checked
 $ClientMode       = $chkClient.Enabled -and $chkClient.Checked
 $ShowConsole      = $chkConsole.Checked
 $form.Dispose()
+
+# Журнал: запуск фиксируется ДО начала этапов. Если процесс оборвётся (сбой,
+# отключение питания), запись без финальной строки останется в history.jsonl
+# и будет показана в «Истории» как прерванная — с последним завершённым этапом.
+try {
+    $script:RunId = (Start-WinUPRunRecord -Mode $Mode -Profile $script:SelectedProfile -LogPath $LogFile).Id
+} catch { $script:RunId = $null }
 
 # Консоль уже скрыта; показываем обратно только если пользователь попросил подробный лог (5 = SW_SHOW)
 if ($ShowConsole) { try { [void][ConHelper]::ShowWindow([ConHelper]::GetConsoleWindow(), 5) } catch {} }
@@ -2828,11 +2905,46 @@ if ($DoRestorePoint) {
             $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
             New-ItemProperty -Path $key -Name 'SystemRestorePointCreationFrequency' -Value 0 -PropertyType DWord -Force | Out-Null
             Checkpoint-Computer -Description 'Перед win11-setup' -RestorePointType MODIFY_SETTINGS
+            # Checkpoint-Computer известен тем, что молча завершается «успешно», даже когда
+            # точка реально не создалась (политика DisableSR, нет места под теневые копии,
+            # сбой VSS). Верифицируем: свежая точка обязана появиться в системе.
+            $cutoff = (Get-Date).AddMinutes(-10)
+            # Get-ComputerRestorePoint возвращает CreationTime в WMI/DMTF
+            # формате. Сравнение строки с DateTime некорректно: конвертация
+            # и отбор свежих точек — в WinUP.Management (покрыто Pester-тестами).
+            $fresh = @(Select-WinUPFreshRestorePoint -Points @(Get-ComputerRestorePoint -ErrorAction Stop) -Cutoff $cutoff)
+            if (-not $fresh.Count) {
+                throw 'Checkpoint-Computer завершился без ошибки, но новая точка восстановления не появилась в системе'
+            }
         }
         Wait-Task $t | Out-Null
         Report OK 'Точка восстановления создана' 'откатить: Win+R -> rstrui'
+        $script:RestorePointOk = $true
     } catch {
+        $script:RestorePointOk = $false
         Report WARN 'Точку восстановления создать не удалось' $_
+    }
+
+    # Точки нет, а дальше — шаги, меняющие систему. Откат через rstrui будет
+    # невозможен: честно предупреждаем и даём передумать.
+    if (-not $script:RestorePointOk) {
+        $riskyChosen = @(
+            $(if ($DoDisableDefender) { 'отключение Защитника Windows' })
+            $(if ($DoDisableServices) { 'отключение системных служб' })
+            $(if ($DoRemoveBloat)     { 'удаление встроенных приложений' })
+            $(if ($DoDisableUpdates)  { 'отключение обновлений Windows' })
+            $(if ($DoOptimize)        { 'оптимизация и очистка системы' })
+        ) | Where-Object { $_ }
+        if ($riskyChosen.Count) {
+            Write-Log "ВНИМАНИЕ: точка восстановления не создана, выбраны рискованные шаги: $($riskyChosen -join ', ')"
+            $rpMsg = "Точка восстановления не создана, а в наборе есть шаги, меняющие систему:`n`n$($riskyChosen -join "`n")`n`nОткатить изменения через Win+R -> rstrui будет НЕВОЗМОЖНО.`n`nПродолжить без точки восстановления?"
+            if ([Windows.Forms.MessageBox]::Show($rpMsg, 'WinUP: точка восстановления не создана', 'YesNo', 'Warning') -ne [Windows.Forms.DialogResult]::Yes) {
+                Write-Log 'Запуск прерван пользователем: нет точки восстановления при рискованных операциях.'
+                Write-Host 'Отменено пользователем (нет точки восстановления). Ничего не изменено.' -ForegroundColor Yellow
+                exit 2
+            }
+            Write-Log 'Пользователь продолжил без точки восстановления.'
+        }
     }
 }
 
@@ -3178,11 +3290,14 @@ if ($DoUpdateDrivers -and $Offline) {
 elseif ($DoUpdateDrivers) {
     Write-Step 'Обновление драйверов'
     try {
-        # Если скрипт запускают повторно — служба обновлений может быть уже выключена
+        # Если скрипт запускают повторно — служба обновлений может быть уже выключена.
+        # Запоминаем исходное состояние: после этапа драйверов вернём его, чтобы повторный
+        # запуск WinUP не оставлял систему в состоянии, которого пользователь не выбирал.
         $wu = Get-Service wuauserv
-        if ($wu.StartType -eq 'Disabled') {
+        $WuWasDisabled = ($wu.StartType -eq 'Disabled')
+        if ($WuWasDisabled) {
             Set-Service wuauserv -StartupType Manual
-            Write-Log 'wuauserv временно включена для поиска драйверов'
+            Write-Log 'wuauserv временно включена для поиска драйверов (вернём как было)'
         }
         Start-Service wuauserv -ErrorAction SilentlyContinue
 
@@ -3228,6 +3343,17 @@ elseif ($DoUpdateDrivers) {
         Wait-Task $t | Out-Null
     } catch {
         Report FAIL 'Поиск драйверов не удался' $_
+    }
+    # Этап закончился: если служба обновлений была выключена ДО запуска — возвращаем
+    # Disabled. Если пользователь выбрал «Отключить обновления», свою политику ниже
+    # применит соответствующий этап — здесь мы лишь отменяем собственное временное изменение.
+    if ($WuWasDisabled) {
+        try {
+            Set-Service wuauserv -StartupType Disabled -ErrorAction Stop
+            Write-Log 'wuauserv возвращена в Disabled (исходное состояние до этапа драйверов)'
+        } catch {
+            Report WARN 'Не удалось вернуть wuauserv в Disabled (как было до этапа драйверов)' $_.Exception.Message
+        }
     }
 }
 
@@ -4246,8 +4372,10 @@ if ($p.ExitCode -ne 0) {
             Report OK 'Первый запуск Windows назначен' 'после перезагрузки войдите — ПК подготовится и выключится сам'
 
             # 2) После первого входа нового владельца — удалить вашу учётную запись
+            #    (если не включён явный opt-in «Оставить техническую учётную запись»)
             $me = [Security.Principal.WindowsIdentity]::GetCurrent()
             $tech = ($me.Name -split '\\')[-1]
+            $script:TechAccountName = $tech
             if ($ClientRemoveTechUser -and $me.User.Value -notmatch '-500$') {
                 $rm = Join-Path $dir 'remove-tech-user.ps1'
                 Set-Content -Path $rm -Encoding UTF8 -Value @"
@@ -4265,6 +4393,9 @@ Remove-Item '$dir' -Recurse -Force -ErrorAction SilentlyContinue
                 Register-ScheduledTask -TaskName 'W11SetupRemoveTechUser' -Action $action -Trigger $trigger `
                     -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
                 Report OK "Ваша учётная запись «$tech» будет удалена после первого входа нового владельца"
+            } elseif (-not $ClientRemoveTechUser) {
+                Report OK "Техническая учётная запись «$tech» останется на ПК (выбрано в настройках)" 'после передачи удалите её вручную: Параметры -> Учётные записи -> Другие пользователи'
+                Add-Manual "Удалите техническую учётную запись «$tech» вручную после передачи ПК: Параметры -> Учётные записи -> Другие пользователи"
             }
             $script:ClientReady = $true
         }
@@ -4375,12 +4506,18 @@ if (-not $script:HistoryRecorded) {
             Summary=$runSummary; StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished; LogPath=$LogFile
         } -Results @($Results) -ManualActions @($script:ManualActions)
     } catch { Write-Log "Не удалось создать HTML-отчёт: $($_.Exception.Message)" }
-    Add-WinUPHistoryEntry @{
-        StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
-        Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
-        Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
-        Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
-    } | Out-Null
+    if ($script:RunId) {
+        Complete-WinUPRunRecord -Id $script:RunId -Status $runStatus -Summary $runSummary -FinishedAt $runFinished `
+            -LastCompletedStage $script:LastStageTitle -ReportPath $reportPath `
+            -Counts @{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count } | Out-Null
+    } else {
+        Add-WinUPHistoryEntry @{
+            StartedAt=$script:StartTime.ToString('o'); FinishedAt=$runFinished
+            Status=$runStatus; Profile=$script:SelectedProfile; Mode=$Mode
+            Summary=$runSummary; LogPath=$LogFile; ReportPath=$reportPath
+            Counts=@{ OK=$ok; SKIP=$skip; WARN=$warn.Count; FAIL=$fail.Count }
+        } | Out-Null
+    }
     $script:HistoryRecorded = $true
 }
 
@@ -4396,7 +4533,11 @@ $sum = "Готово!`n`nУспешно: $ok`nНе требовалось: $skip
 if ($script:ManualActions.Count) { $sum += "`n`nЧто сделать руками:`n - " + (($script:ManualActions) -join "`n - ") }
 
 if ($script:ClientReady) {
-    $m = "$sum`n`nПОДГОТОВКА К ПЕРЕДАЧЕ: после перезагрузки войдите в Windows ещё раз — компьютер сам запустит «Первый запуск» и выключится, после этого его можно отдавать.`n`nПерезагрузить сейчас?"
+    $clientNote = 'ПОДГОТОВКА К ПЕРЕДАЧЕ: после перезагрузки войдите в Windows ещё раз — компьютер сам запустит «Первый запуск» и выключится, после этого его можно отдавать.'
+    if (-not $ClientRemoveTechUser) {
+        $clientNote += "`n`nВНИМАНИЕ: техническая учётная запись «$script:TechAccountName» останется на ПК по вашему выбору. Новый владелец сможет войти в неё и увидеть её файлы — удалите её вручную после передачи."
+    }
+    $m = "$sum`n`n$clientNote`n`nПерезагрузить сейчас?"
     if ([Windows.Forms.MessageBox]::Show($m, 'WinUP — готово', 'YesNo', 'Information') -eq 'Yes') { Restart-Computer -Force }
 } elseif ($Mode -eq 'stress') {
     [Windows.Forms.MessageBox]::Show($sum, 'WinUP — готово', 'OK', 'Information') | Out-Null
