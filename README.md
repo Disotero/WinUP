@@ -12,9 +12,9 @@ PowerShell + графический интерфейс на WinForms. Для т�
 
 ## Скачать и запустить
 
-Текущая версия — **0.2.4**. Архив `WinUP-0.2.4.zip` лежит в [Releases](../../releases).
+Текущая версия — **0.3.0**. Архив `WinUP-0.3.0.zip` лежит в [Releases](../../releases).
 
-1. После публикации релиза скачайте архив `WinUP-0.2.4.zip` и распакуйте.
+1. После публикации релиза скачайте архив `WinUP-0.3.0.zip` и распакуйте.
 2. Запустите `Настройка Windows.bat` или `Настройка Windows.exe` — exe лежит рядом с папкой `system`, без неё не запустится, поэтому в релизе весь каталог.
 3. Подтвердите UAC: нужны права администратора.
 4. Windows SmartScreen может предупредить о неподписанном exe — «Подробнее» → «Выполнить в любом случае».
@@ -82,7 +82,7 @@ WinUP/
 
 ## Сборка и выпуск новой версии
 
-Локально exe собирается скриптом `windows-setup/system/build-exe.ps1` (ПКМ → «Выполнить с помощью PowerShell»): он компилирует `system/launcher-src/Launcher.cs` через csc.exe из .NET Framework 4 — скачивать ничего не нужно. Для выпуска обновите `system/version.txt`, добавьте запись в CHANGELOG и отправьте тег вида `v0.2.4` (`git tag v0.2.4 && git push origin v0.2.4`) — тег обязан совпадать с `version.txt`, иначе сборка упадёт. Actions проверит синтаксис и UTF-8 BOM, запустит Pester-тесты, соберёт оба лаунчера и опубликует ZIP в Releases. PowerShell 5.1 уже есть в Windows: клон → запуск `.bat`.
+Локально exe собирается скриптом `windows-setup/system/build-exe.ps1` (ПКМ → «Выполнить с помощью PowerShell»): он компилирует `system/launcher-src/Launcher.cs` через csc.exe из .NET Framework 4 — скачивать ничего не нужно. Для выпуска обновите `system/version.txt`, добавьте запись в CHANGELOG и отправьте тег вида `v0.3.0` (`git tag v0.3.0 && git push origin v0.3.0`) — тег обязан совпадать с `version.txt`, иначе сборка упадёт. Actions проверит синтаксис и UTF-8 BOM, запустит Pester-тесты, соберёт оба лаунчера и опубликует ZIP в Releases. PowerShell 5.1 уже есть в Windows: клон → запуск `.bat`.
 
 ---
 
