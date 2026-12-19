@@ -2850,11 +2850,9 @@ if ($DoRestorePoint) {
             # сбой VSS). Верифицируем: свежая точка обязана появиться в системе.
             $cutoff = (Get-Date).AddMinutes(-10)
             # Get-ComputerRestorePoint возвращает CreationTime в WMI/DMTF
-            # формате. Сравнение строки с DateTime некорректно: сначала
-            # преобразуем значение штатным System.Management конвертером.
-            $fresh = @(Get-ComputerRestorePoint -ErrorAction Stop | Where-Object {
-                try { [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$_.CreationTime) -gt $cutoff } catch { $false }
-            })
+            # формате. Сравнение строки с DateTime некорректно: конвертация
+            # и отбор свежих точек — в WinUP.Management (покрыто Pester-тестами).
+            $fresh = @(Select-WinUPFreshRestorePoint -Points @(Get-ComputerRestorePoint -ErrorAction Stop) -Cutoff $cutoff)
             if (-not $fresh.Count) {
                 throw 'Checkpoint-Computer завершился без ошибки, но новая точка восстановления не появилась в системе'
             }

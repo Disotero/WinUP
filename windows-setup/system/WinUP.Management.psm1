@@ -232,4 +232,42 @@ function Reset-WinUPCancellation { $script:WinUPCancelRequested = $false }
 function Request-WinUPCancellation { $script:WinUPCancelRequested = $true }
 function Test-WinUPCancellationRequested { return [bool]$script:WinUPCancelRequested }
 
-Export-ModuleMember -Function Get-WinUPDataDirectory,Get-WinUPProfile,Get-WinUPSettings,Save-WinUPSettings,Get-WinUPRiskItems,Add-WinUPHistoryEntry,New-WinUPRunReport,Get-WinUPHistory,Reset-WinUPCancellation,Request-WinUPCancellation,Test-WinUPCancellationRequested
+function ConvertTo-WinUPDateTime {
+    <#
+        Get-ComputerRestorePoint отдаёт CreationTime строкой WMI/DMTF
+        ('20261219120000.000000+000'); сравнивать её с DateTime нельзя.
+        Уже готовый DateTime проходит как есть, пустое/битое значение — $null.
+    #>
+    param([AllowNull()]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    try {
+        return [System.Management.ManagementDateTimeConverter]::ToDateTime($text)
+    } catch {
+        return $null
+    }
+}
+
+function Select-WinUPFreshRestorePoint {
+    <#
+        Отбирает точки восстановления, созданные позже $Cutoff.
+        Точки с некорректной датой не считаются свежими.
+    #>
+    param(
+        [Parameter(Mandatory=$true)][datetime]$Cutoff,
+        [AllowNull()][object[]]$Points
+    )
+    $fresh = New-Object System.Collections.Generic.List[object]
+    foreach ($point in @($Points)) {
+        if ($null -eq $point) { continue }
+        $prop = $point.PSObject.Properties['CreationTime']
+        if ($null -eq $prop) { continue }
+        $created = ConvertTo-WinUPDateTime $prop.Value
+        if ($null -ne $created -and $created -gt $Cutoff) { $fresh.Add($point) }
+    }
+    return $fresh.ToArray()
+}
+
+Export-ModuleMember -Function Get-WinUPDataDirectory,Get-WinUPProfile,Get-WinUPSettings,Save-WinUPSettings,Get-WinUPRiskItems,Add-WinUPHistoryEntry,New-WinUPRunReport,Get-WinUPHistory,Reset-WinUPCancellation,Request-WinUPCancellation,Test-WinUPCancellationRequested,ConvertTo-WinUPDateTime,Select-WinUPFreshRestorePoint
