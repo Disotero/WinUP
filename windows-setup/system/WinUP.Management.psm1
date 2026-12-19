@@ -96,7 +96,7 @@ function Get-WinUPRiskItems {
     param([hashtable]$Flags = @{})
     $risks = New-Object System.Collections.Generic.List[object]
     $map = @(
-        @{ Key='DisableDefender'; Text='Отключить Защитник Windows'; Severity='critical'; Reversible=$true }
+        @{ Key='DisableDefender'; Text='Отключить Защитник Windows (а вместе с ним SmartScreen и запросы UAC)'; Severity='critical'; Reversible=$true }
         @{ Key='DisableUpdates'; Text='Отключить автоматические обновления Windows'; Severity='high'; Reversible=$true }
         @{ Key='DisableServices'; Text='Отключить выбранные системные службы'; Severity='high'; Reversible=$true }
         @{ Key='RemoveBloat'; Text='Удалить встроенные приложения Windows'; Severity='medium'; Reversible=$false }

@@ -42,7 +42,9 @@
 #>
 param(
     # Собрать офлайн-папку (так запускает кнопка «Собрать офлайн-папку» в стартовом окне)
-    [switch]$PrepareOffline
+    [switch]$PrepareOffline,
+    # Имя пользователя, запустившего программу до повышения прав (передаётся self-elevation)
+    [string]$OrigUser
 )
 
 # Сервисы управления WinUP: профили безопасности, настройки, история и отмена.
@@ -1579,8 +1581,10 @@ function Disable-ServiceSafe([string]$Name, [string]$Desc) {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).
     IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    # Перезапускаем себя от имени администратора
-    $elevArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+    # Перезапускаем себя от имени администратора. -OrigUser нужен, чтобы поймать
+    # случай «UAC подтвердил ДРУГОЙ аккаунт администратора»: тогда HKCU-твики уйдут
+    # в профиль этого чужого админа — ниже покажем предупреждение.
+    $elevArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-OrigUser', "`"$env:USERNAME`"")
     if ($PrepareOffline) { $elevArgs += '-PrepareOffline' }
     try {
         Start-Process powershell.exe -Verb RunAs -ArgumentList $elevArgs
@@ -1756,6 +1760,16 @@ if ($PrepareOffline) {
 # ---------------------------------------------------------------------------
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+
+# Если программу запустил один пользователь, а права дал ДРУГОЙ админ (своими данными UAC),
+# то HKCU-твики (тёмная тема, раскладки, GameBar, StorageSense…) применятся в профиль этого
+# админа, а не того, кто запускал. Как в «Переносе данных»: предупреждаем и даём отменить.
+if ($OrigUser -and $OrigUser -ne $env:USERNAME) {
+    $m = "Программу запустил пользователь «$OrigUser», а права администратора выданы под «$env:USERNAME».`n`n" +
+         "Настройки профиля (тёмная тема, раскладки, автозагрузка и другие) применятся к «$env:USERNAME», а не к «$OrigUser».`n`n" +
+         'Продолжить всё равно?'
+    if ([Windows.Forms.MessageBox]::Show($m, 'Настройка Windows — внимание', 'YesNo', 'Warning') -ne [Windows.Forms.DialogResult]::Yes) { exit }
+}
 
 # Скрытие/показ окна консоли (для настройки «показывать консоль»)
 if (-not ('ConHelper' -as [type])) {
@@ -2295,7 +2309,7 @@ $profileDescription.Margin=New-Object Windows.Forms.Padding(2,0,0,8); $pSettings
 $pSettings.Controls.Add((New-SectionLabel 'Системные изменения' $rowW))
 $initialSecurity = Get-WinUPProfile -Name $script:SelectedProfile
 $securitySaved = $script:SavedSecurityOptions
-$chkDisableDefender = New-ToggleRow 'Отключить Защитник Windows' 'Снижает защиту системы. По умолчанию выключено.' ([bool]$initialSecurity.DisableDefender) $true $rowW
+$chkDisableDefender = New-ToggleRow 'Отключить Защитник Windows' 'Отключает также SmartScreen и запросы UAC. Снижает защиту системы. По умолчанию выключено.' ([bool]$initialSecurity.DisableDefender) $true $rowW
 $chkDisableUpdates = New-ToggleRow 'Отключить автоматические обновления Windows' 'Вы не будете автоматически получать исправления безопасности.' ([bool]$initialSecurity.DisableUpdates) $true $rowW
 $chkDisableServices = New-ToggleRow 'Отключить выбранные службы Windows' 'Некоторые функции Windows, Xbox, геолокация и отчёты могут перестать работать.' ([bool]$initialSecurity.DisableServices) $true $rowW
 $chkRemoveBloat = New-ToggleRow 'Удалить встроенные приложения Windows' 'Удаление может затронуть приложения, которыми вы пользуетесь.' ([bool]$initialSecurity.RemoveBloat) $true $rowW
@@ -2495,8 +2509,11 @@ function Get-ModeFlags([string]$Mode, [bool]$Stress) {
         $f.StressTest = $true
     }
     elseif ($Mode -eq 'optimize') {
-        foreach ($k in @($f.Keys)) { if ($k -notin 'Optimize', 'DisableServices', 'RemoveBloat', 'StartupCleanup', 'Cleanup') { $f[$k] = $false } }
+        foreach ($k in @($f.Keys)) { if ($k -notin 'Optimize', 'DisableServices', 'RemoveBloat', 'StartupCleanup', 'Cleanup', 'RestorePoint') { $f[$k] = $false } }
         $f.Optimize = $true; $f.StartupCleanup = $true; $f.Cleanup = $true
+        # Оптимизация меняет систему (службы, Appx, DISM/ResetBase, удаление драйверов) —
+        # точка восстановления нужна здесь не меньше, чем в полном режиме.
+        $f.RestorePoint = $true
     }
     if (-not $f.Optimize) { $f.StartupCleanup = $false; $f.Cleanup = $false }
     return $f
@@ -2596,7 +2613,7 @@ $btnStart.Add_Click({
         'all'      { $warn += 'Обычно это занимает 20–60 минут. Нужен интернет.' }
         'apps'     { $warn += 'Обычно это занимает 10–30 минут. Нужен интернет.' }
         'stress'   { $warn += 'Это займёт около 10–15 минут. Нужен интернет, чтобы скачать тесты.' }
-        'optimize' { $warn += 'Обычно это занимает 3–10 минут. Интернет не обязателен.'; if ($OptOptions.SfcDism) { $warn += 'Проверка системных файлов добавит ещё 5–15 минут.' } }
+        'optimize' { $warn += 'Обычно это занимает 3–10 минут. Интернет не обязателен. Сначала создаётся точка восстановления.'; if ($OptOptions.SfcDism) { $warn += 'Проверка системных файлов добавит ещё 5–15 минут.' } }
     }
     if ($mode -eq 'all') {
         if ($chkDisableDefender.Checked) { $warn += 'Защитник Windows будет отключён.' } else { $warn += 'Защитник Windows останется включённым.' }
@@ -2828,11 +2845,43 @@ if ($DoRestorePoint) {
             $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
             New-ItemProperty -Path $key -Name 'SystemRestorePointCreationFrequency' -Value 0 -PropertyType DWord -Force | Out-Null
             Checkpoint-Computer -Description 'Перед win11-setup' -RestorePointType MODIFY_SETTINGS
+            # Checkpoint-Computer известен тем, что молча завершается «успешно», даже когда
+            # точка реально не создалась (политика DisableSR, нет места под теневые копии,
+            # сбой VSS). Верифицируем: свежая точка обязана появиться в системе.
+            $cutoff = (Get-Date).AddMinutes(-10)
+            $fresh = @(Get-ComputerRestorePoint -ErrorAction Stop | Where-Object { $_.CreationTime -gt $cutoff })
+            if (-not $fresh.Count) {
+                throw 'Checkpoint-Computer завершился без ошибки, но новая точка восстановления не появилась в системе'
+            }
         }
         Wait-Task $t | Out-Null
         Report OK 'Точка восстановления создана' 'откатить: Win+R -> rstrui'
+        $script:RestorePointOk = $true
     } catch {
+        $script:RestorePointOk = $false
         Report WARN 'Точку восстановления создать не удалось' $_
+    }
+
+    # Точки нет, а дальше — шаги, меняющие систему. Откат через rstrui будет
+    # невозможен: честно предупреждаем и даём передумать.
+    if (-not $script:RestorePointOk) {
+        $riskyChosen = @(
+            $(if ($DoDisableDefender) { 'отключение Защитника Windows' })
+            $(if ($DoDisableServices) { 'отключение системных служб' })
+            $(if ($DoRemoveBloat)     { 'удаление встроенных приложений' })
+            $(if ($DoDisableUpdates)  { 'отключение обновлений Windows' })
+            $(if ($DoOptimize)        { 'оптимизация и очистка системы' })
+        ) | Where-Object { $_ }
+        if ($riskyChosen.Count) {
+            Write-Log "ВНИМАНИЕ: точка восстановления не создана, выбраны рискованные шаги: $($riskyChosen -join ', ')"
+            $rpMsg = "Точка восстановления не создана, а в наборе есть шаги, меняющие систему:`n`n$($riskyChosen -join "`n")`n`nОткатить изменения через Win+R -> rstrui будет НЕВОЗМОЖНО.`n`nПродолжить без точки восстановления?"
+            if ([Windows.Forms.MessageBox]::Show($rpMsg, 'WinUP: точка восстановления не создана', 'YesNo', 'Warning') -ne [Windows.Forms.DialogResult]::Yes) {
+                Write-Log 'Запуск прерван пользователем: нет точки восстановления при рискованных операциях.'
+                Write-Host 'Отменено пользователем (нет точки восстановления). Ничего не изменено.' -ForegroundColor Yellow
+                exit 2
+            }
+            Write-Log 'Пользователь продолжил без точки восстановления.'
+        }
     }
 }
 
@@ -3178,11 +3227,14 @@ if ($DoUpdateDrivers -and $Offline) {
 elseif ($DoUpdateDrivers) {
     Write-Step 'Обновление драйверов'
     try {
-        # Если скрипт запускают повторно — служба обновлений может быть уже выключена
+        # Если скрипт запускают повторно — служба обновлений может быть уже выключена.
+        # Запоминаем исходное состояние: после этапа драйверов вернём его, чтобы повторный
+        # запуск WinUP не оставлял систему в состоянии, которого пользователь не выбирал.
         $wu = Get-Service wuauserv
-        if ($wu.StartType -eq 'Disabled') {
+        $WuWasDisabled = ($wu.StartType -eq 'Disabled')
+        if ($WuWasDisabled) {
             Set-Service wuauserv -StartupType Manual
-            Write-Log 'wuauserv временно включена для поиска драйверов'
+            Write-Log 'wuauserv временно включена для поиска драйверов (вернём как было)'
         }
         Start-Service wuauserv -ErrorAction SilentlyContinue
 
@@ -3228,6 +3280,17 @@ elseif ($DoUpdateDrivers) {
         Wait-Task $t | Out-Null
     } catch {
         Report FAIL 'Поиск драйверов не удался' $_
+    }
+    # Этап закончился: если служба обновлений была выключена ДО запуска — возвращаем
+    # Disabled. Если пользователь выбрал «Отключить обновления», свою политику ниже
+    # применит соответствующий этап — здесь мы лишь отменяем собственное временное изменение.
+    if ($WuWasDisabled) {
+        try {
+            Set-Service wuauserv -StartupType Disabled -ErrorAction Stop
+            Write-Log 'wuauserv возвращена в Disabled (исходное состояние до этапа драйверов)'
+        } catch {
+            Report WARN 'Не удалось вернуть wuauserv в Disabled (как было до этапа драйверов)' $_.Exception.Message
+        }
     }
 }
 
